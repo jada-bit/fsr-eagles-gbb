@@ -788,6 +788,9 @@
             // NEW: opponent roster UI. pendingOppTag = an opponent make/foul just logged, waiting for
             // "which of their players?" (only asked when an opponent roster has been entered).
             const [pendingOppTag, setPendingOppTag] = React.useState(null);
+            // NEW: after a missed free throw (ours or theirs), ask who got the rebound — same as a missed
+            // shot on the shot chart. 'us' or 'opp' = whose free throw it was.
+            const [pendingFtRebound, setPendingFtRebound] = React.useState(null);
             const [showOppRoster, setShowOppRoster] = React.useState(false);
             const [oppNumDraft, setOppNumDraft] = React.useState('');
             const [oppNameDraft, setOppNameDraft] = React.useState('');
@@ -1194,6 +1197,14 @@
                 setPendingAction(null);
                 setSelectedPlayer(pid);
                 setPendingShotStat({ statKey: a.statKey, pointVal: a.pointVal, forPid: pid });
+                if (a.statKey === 'fta') setPendingFtRebound('us');
+            };
+            // NEW: their missed free throw, then the same rebound question.
+            const logOpponentFtMiss = () => { logOpponentAction('fta'); if (requireEditor()) setPendingFtRebound('opp'); };
+            const finishFtRebound = (who) => {
+                setPendingFtRebound(null);
+                if (who === 'opp') logOpponentAction('reb');
+                else if (who !== null && who !== undefined) logRebound(who);
             };
             // NEW: opponent buttons need no "who?" step. This also fixes a bug where a second opponent
             // free throw in a row showed "Select a Player" because the selection had been cleared.
@@ -2246,8 +2257,9 @@
                                         <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-sm">
                                             {[
                                                 ['Shots (both teams)', 'Tap the spot on the court. Then tap the shooter (or Opponent) and the check for made or the X for missed. It asks for the assist or rebound next.'],
-                                                ['Everything else for us', 'Tap the button (rebound, steal, foul, and so on), then the player.'],
-                                                ['The other team', 'Red buttons. One tap each, no player needed.'],
+                                                ['Everything else for us', 'Tap the button (steal, block, turnover, foul, free throw), then the player. A missed free throw asks who got the rebound — tap No rebound if it was not the last shot.'],
+                                                ['Missed a rebound or assist?', 'Use the small + Rebound / + Assist buttons under the keypad.'],
+                                                ['The other team', 'Red buttons. If their roster is entered, baskets and fouls ask which player (Skip is fine).'],
                                                 ['Made a mistake?', 'Tap the play in Recent plays and confirm to undo it.'],
                                                 ['Timeouts', 'Tap a gold dot to use one. If it was a mistake, undo it from Recent plays.'],
                                                 ['Subs', 'Tap the swap button on the player coming out, then pick who goes in.'],
@@ -2283,6 +2295,26 @@
                                             })}
                                         </div>
                                         <button onClick={()=>setPendingAction(null)} className="w-full mt-4 py-3 bg-zinc-800 text-zinc-300 font-bold rounded-xl">Cancel</button>
+                                    </div>
+                                </div>
+                            )}
+
+                            {/* NEW: rebound after a missed free throw (ours or theirs). Skip if it wasn't the last shot. */}
+                            {pendingFtRebound && !pendingAction && (
+                                <div className="fixed inset-0 z-[100] bg-black/80 flex items-center justify-center p-4" onClick={()=>finishFtRebound(null)}>
+                                    <div className="bg-zinc-900 border border-zinc-700 rounded-2xl p-5 w-full max-w-xl" onClick={e=>e.stopPropagation()}>
+                                        <div className="text-center text-2xl font-black uppercase mb-1">{pendingFtRebound === 'opp' ? 'They missed the free throw' : 'Missed free throw'}</div>
+                                        <div className="text-center text-sm text-zinc-400 mb-4">Who got the rebound?</div>
+                                        <div className="grid grid-cols-3 gap-3">
+                                            {activePlayers.map(p => (
+                                                <button key={p.id} onClick={()=>finishFtRebound(p.id)} className="bg-zinc-800 hover:bg-gold hover:text-black rounded-xl py-3 px-2 text-center" style={{minHeight:'64px'}}>
+                                                    <div className="text-lg font-black leading-tight">{sn(p.name)}</div>
+                                                    <div className="text-xs text-zinc-400">#{jerseyNum(p)}</div>
+                                                </button>
+                                            ))}
+                                            <button onClick={()=>finishFtRebound('opp')} className="bg-red-900/70 hover:bg-red-700 rounded-xl py-3 px-2 text-center font-black" style={{minHeight:'64px'}}>They got it</button>
+                                        </div>
+                                        <button onClick={()=>finishFtRebound(null)} className="w-full mt-4 py-3 bg-zinc-800 text-zinc-300 font-bold rounded-xl">No rebound — not the last free throw</button>
                                     </div>
                                 </div>
                             )}
@@ -2378,11 +2410,18 @@
                                 {/* Column 3: everything else, ours on top, theirs in red */}
                                 <div className="live-col keypad col-keys">
                                     <div className="keypad-row"><button onClick={() => startAction('ftm', 1, 'FT made')} className="kb-stat-btn bg-make" style={{minHeight:'48px'}}>FT MADE (+1)</button><button onClick={() => startAction('fta', 0, 'FT missed')} className="kb-stat-btn bg-miss" style={{minHeight:'48px'}}>FT MISSED</button></div>
-                                    <div className="keypad-row"><button onClick={() => startAction('reb', 0, 'Rebound')} className="kb-stat-btn bg-action" style={{minHeight:'48px'}}>REBOUND</button><button onClick={() => startAction('ast', 0, 'Assist')} className="kb-stat-btn bg-action" style={{minHeight:'48px'}}>ASSIST</button><button onClick={() => startAction('stl', 0, 'Steal')} className="kb-stat-btn bg-action" style={{minHeight:'48px'}}>STEAL</button></div>
-                                    <div className="keypad-row"><button onClick={() => startAction('blk', 0, 'Block')} className="kb-stat-btn bg-action" style={{minHeight:'48px'}}>BLOCK</button><button onClick={() => startAction('to', 0, 'Turnover')} className="kb-stat-btn bg-neg" style={{minHeight:'48px'}}>TURNOVER</button><button onClick={() => startAction('pf', 0, 'Foul')} className="kb-stat-btn bg-neg" style={{minHeight:'48px'}}>FOUL</button></div>
+                                    {/* CHANGED: rebounds and assists are asked for automatically (shot chart, and now missed
+                                        free throws), so they moved to a small "fix a play" row below. */}
+                                    <div className="keypad-row"><button onClick={() => startAction('stl', 0, 'Steal')} className="kb-stat-btn bg-action" style={{minHeight:'48px'}}>STEAL</button><button onClick={() => startAction('blk', 0, 'Block')} className="kb-stat-btn bg-action" style={{minHeight:'48px'}}>BLOCK</button></div>
+                                    <div className="keypad-row"><button onClick={() => startAction('to', 0, 'Turnover')} className="kb-stat-btn bg-neg" style={{minHeight:'48px'}}>TURNOVER</button><button onClick={() => startAction('pf', 0, 'Foul')} className="kb-stat-btn bg-neg" style={{minHeight:'48px'}}>FOUL</button></div>
+                                    <div className="flex items-center gap-2 px-1">
+                                        <span className="text-[10px] font-black uppercase text-zinc-500 whitespace-nowrap">Missed one?</span>
+                                        <button onClick={() => startAction('reb', 0, 'Rebound')} className="flex-1 py-1.5 rounded-lg bg-zinc-800 border border-zinc-700 text-zinc-200 text-[11px] font-black uppercase">+ Rebound</button>
+                                        <button onClick={() => startAction('ast', 0, 'Assist')} className="flex-1 py-1.5 rounded-lg bg-zinc-800 border border-zinc-700 text-zinc-200 text-[11px] font-black uppercase">+ Assist</button>
+                                    </div>
                                     <div className="opp-pad">
                                         <div className="flex items-center justify-between gap-2"><div className="text-[10px] font-black uppercase text-red-400">Opponent</div><button onClick={()=>setShowOppRoster(true)} className="px-3 py-1 rounded-full bg-zinc-800 border border-zinc-700 text-zinc-200 text-[11px] font-black uppercase">{oppRoster.length ? `Their roster (${oppRoster.length})` : '+ Their roster'}</button></div>
-                                        <div className="keypad-row"><button onClick={() => logOpponentAction('ftm', 1)} className="kb-stat-btn bg-make" style={{minHeight:'48px'}}>THEIR FT MADE</button><button onClick={() => logOpponentAction('fta')} className="kb-stat-btn bg-miss" style={{minHeight:'48px'}}>THEIR FT MISSED</button></div>
+                                        <div className="keypad-row"><button onClick={() => logOpponentAction('ftm', 1)} className="kb-stat-btn bg-make" style={{minHeight:'48px'}}>THEIR FT MADE</button><button onClick={logOpponentFtMiss} className="kb-stat-btn bg-miss" style={{minHeight:'48px'}}>THEIR FT MISSED</button></div>
                                         <div className="keypad-row"><button onClick={() => logOpponentAction('to')} className="kb-stat-btn bg-neg" style={{minHeight:'48px'}}>THEIR TURNOVER</button><button onClick={() => logOpponentAction('pf')} className="kb-stat-btn bg-neg" style={{minHeight:'48px'}}>THEIR FOUL</button></div>
                                     </div>
                                 </div>
