@@ -909,24 +909,74 @@
                 }
             };
 
+            // NEW: alumni no longer hold their jersey number hostage. A player's `id` is still the
+            // unique key everything looks players up by (lineups, live stat entry, roster edits), and
+            // for active players it IS their jersey number. When a current player takes a number an
+            // alumna wore, the alumna is quietly moved to a spare internal id (1000+) and her real
+            // jersey is kept in `num` for display (see jerseyNum). Her stats are untouched — games
+            // and Profiles match players by name, not number. Ids stay unique across the whole roster.
+            const spareAlumniId = (players) => {
+                let n = 1000;
+                while (players.some(p => p.id === n)) n++;
+                return n;
+            };
+            // Moves any alumna currently keyed by `num` onto a spare id so `num` is free to use.
+            const freeNumberFromAlumni = (players, num) => players.map(p => {
+                if (p.id !== num || p.active !== false) return p;
+                return { ...p, id: spareAlumniId(players), num: jerseyNum(p) };
+            });
+
             const addRosterPlayer = (team, player) => {
                 if(!requireEditor()) return;
                 const current = rosterData[team] || [];
-                if (current.some(p => p.id === player.id)) return showToast("That jersey number is already on the roster", "error");
-                saveRoster(team, [...current, player]);
+                const holder = current.find(p => p.id === player.id && p.active !== false);
+                if (holder) return showToast(`#${player.id} is already worn by ${holder.name}`, "error");
+                saveRoster(team, [...freeNumberFromAlumni(current, player.id), player]);
                 showToast(`${player.name} added to roster`, "success");
             };
 
             const updateRosterPlayer = (team, id, fields) => {
-                if(!requireEditor()) return;
-                const current = rosterData[team] || [];
-                // NEW: block editing a player's jersey number to one that's already taken on this
-                // team's roster. Without this, two players end up sharing an id, and anything that
-                // looks a player up by id (active lineup, live stat entry) can silently grab the wrong
-                // one, or a starter can vanish from the lineup entirely if their old number is now gone.
-                if (fields.id !== undefined && fields.id !== id && current.some(p => p.id === fields.id)) {
-                    showToast("That jersey number is already taken by another player on this roster", "error");
-                    return;
+                if(!requireEditor()) return false;
+                let current = rosterData[team] || [];
+                const target = current.find(p => p.id === id);
+                if (!target) return false;
+                const isAlumni = target.active === false;
+                const activeHolder = (num) => current.find(p => p.id === num && p.active !== false && p.id !== id);
+
+                // Changing an alumna's number only changes what's displayed for her — she isn't in
+                // live games, so it can't collide with anyone. Keep her internal id as is.
+                if (isAlumni && fields.id !== undefined) {
+                    const { id: newNum, ...rest } = fields;
+                    const updated = { ...target, ...rest };
+                    if (newNum === target.id) delete updated.num; else updated.num = newNum;
+                    return saveRoster(team, current.map(p => p.id === id ? updated : p));
+                }
+
+                // Restoring an alumna to active: she needs her jersey number back as her id, so it
+                // must not be worn by a current player.
+                if (isAlumni && fields.active === true) {
+                    const num = jerseyNum(target);
+                    const holder = activeHolder(num);
+                    if (holder) {
+                        showToast(`Can't restore ${target.name} — #${num} is worn by ${holder.name}. Change ${target.name.split(' ')[0]}'s number first.`, "error");
+                        return false;
+                    }
+                    current = freeNumberFromAlumni(current.filter(p => p.id !== id), num);
+                    const restored = { ...target, ...fields, id: num };
+                    delete restored.num;
+                    return saveRoster(team, [...current, restored]);
+                }
+
+                // Changing an active player's number: block it only if another CURRENT player wears it
+                // (two active players sharing an id would let lineups / live stat entry grab the wrong
+                // one). If an alumna has it, she's moved aside automatically.
+                if (fields.id !== undefined && fields.id !== id) {
+                    const holder = activeHolder(fields.id);
+                    if (holder) {
+                        showToast(`#${fields.id} is already worn by ${holder.name}`, "error");
+                        return false;
+                    }
+                    current = freeNumberFromAlumni(current, fields.id);
                 }
                 saveRoster(team, current.map(p => p.id === id ? { ...p, ...fields } : p));
             };
@@ -2556,7 +2606,7 @@
 
                     {view === 'profiles' && (
                         <div className="animate-slideIn">
-                            <div className="mb-4 overflow-x-auto pb-2 no-print"><div className="flex gap-2">{[...ROSTER].sort((a,b)=>(a.active===false?1:0)-(b.active===false?1:0)).map(p=>(<button key={p.id} onClick={()=>setSelectedProfile(p.name)} className={`px-4 py-2 rounded-lg text-xs font-bold uppercase whitespace-nowrap border transition ${selectedProfile===p.name?'bg-white text-black border-white':(p.active===false?'bg-black text-zinc-600 border-zinc-900 opacity-60':'bg-black text-zinc-500 border-zinc-800')}`}>#{p.id} {p.name}{p.active===false ? <Icon name="gradcap" className="ml-1" /> : ''}{p.grad ? ` '${String(p.grad).slice(-2)}` : ''}</button>))}</div></div>
+                            <div className="mb-4 overflow-x-auto pb-2 no-print"><div className="flex gap-2">{[...ROSTER].sort((a,b)=>(a.active===false?1:0)-(b.active===false?1:0)).map(p=>(<button key={p.id} onClick={()=>setSelectedProfile(p.name)} className={`px-4 py-2 rounded-lg text-xs font-bold uppercase whitespace-nowrap border transition ${selectedProfile===p.name?'bg-white text-black border-white':(p.active===false?'bg-black text-zinc-600 border-zinc-900 opacity-60':'bg-black text-zinc-500 border-zinc-800')}`}>#{jerseyNum(p)} {p.name}{p.active===false ? <Icon name="gradcap" className="ml-1" /> : ''}{p.grad ? ` '${String(p.grad).slice(-2)}` : ''}</button>))}</div></div>
                             {/* NEW: Season vs. career (all-time, this team) totals toggle. */}
                             <div className="mb-6 no-print flex gap-1 bg-zinc-900 border border-zinc-800 rounded-full p-1 w-fit">
                                 <button onClick={()=>setProfileScope('season')} className={`nav-btn ${profileScope==='season'?'active-nav':'inactive-nav'}`}>{activeSeason} Season</button>
@@ -2567,7 +2617,7 @@
                             ) : (
                             <>
                             <div className="print-header"><h1 className="text-4xl font-black uppercase">{profileScope==='career' ? 'Career Stat Sheet' : 'Season Stat Sheet'}</h1><p className="text-lg">{selectedProfile}{profileScope==='career' ? '' : ` • ${activeSeason}`}</p></div>
-                            <div className="bento-card relative overflow-hidden mb-6"><div className="absolute top-0 right-0 p-8 opacity-10 font-black italic text-9xl">{playerInfo.id}</div><div className="relative z-10 flex justify-between items-end"><div><h2 className="text-4xl md:text-6xl font-black italic uppercase leading-none">{playerInfo.name}</h2><div className="mt-2 text-sm font-bold text-zinc-500">{profile.totals.gp} Games • {profile.totals.pts} Pts</div></div><button onClick={()=>window.print()} className="no-print bg-white text-black px-6 py-2 rounded-full font-bold uppercase text-xs hover:bg-gold transition shadow-lg"><Icon name="printer" className="mr-1.5" />PDF</button></div></div>
+                            <div className="bento-card relative overflow-hidden mb-6"><div className="absolute top-0 right-0 p-8 opacity-10 font-black italic text-9xl">{jerseyNum(playerInfo)}</div><div className="relative z-10 flex justify-between items-end"><div><h2 className="text-4xl md:text-6xl font-black italic uppercase leading-none">{playerInfo.name}</h2><div className="mt-2 text-sm font-bold text-zinc-500">{profile.totals.gp} Games • {profile.totals.pts} Pts</div></div><button onClick={()=>window.print()} className="no-print bg-white text-black px-6 py-2 rounded-full font-bold uppercase text-xs hover:bg-gold transition shadow-lg"><Icon name="printer" className="mr-1.5" />PDF</button></div></div>
                             <div className="grid grid-cols-2 md:grid-cols-6 gap-4 mb-6"><StatBox label="PPG" val={profile.avgs.ppg} color="text-gold" /><StatBox label="eFG%" val={profile.pcts.eFG+'%'} color="text-blue-400" /><StatBox label="TS%" val={profile.pcts.TS+'%'} color="text-purple-400" /><StatBox label="RPG" val={profile.avgs.rpg} /><StatBox label="APG" val={profile.avgs.apg} /><StatBox label="FG%" val={profile.pcts.fg+'%'} /></div>
                             
                             <div className="bento-card mb-6 border-l-4 border-blue-400"><h3 className="text-xs font-bold text-zinc-500 uppercase mb-2"><Icon name="bulb" className="mr-1.5" />Metric Decoder</h3><div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs"><div><span className="font-bold text-blue-400">eFG% (Effective FG%):</span> Adjusts for the fact that a 3-pointer is worth 50% more than a 2-pointer. <br/><span className="text-zinc-500 italic">Formula: (FGM + 0.5 * 3PM) / FGA</span></div><div><span className="font-bold text-purple-400">TS% (True Shooting %):</span> The gold standard for efficiency. Includes 2s, 3s, and Free Throws. <br/><span className="text-zinc-500 italic">Formula: PTS / (2 * (FGA + 0.44 * FTA))</span></div></div></div>
@@ -3874,6 +3924,11 @@ service cloud.firestore {
             );
         }
 
+        // NEW: the jersey number to SHOW for a player. Normally that's her id; an alumna whose number
+        // has since been given to a current player keeps her real number in `num` (see
+        // freeNumberFromAlumni in App).
+        function jerseyNum(p) { return (p && p.num !== undefined) ? p.num : (p ? p.id : undefined); }
+
         function RosterManager({ rosterData, rosterLoaded, initialTeam, onAdd, onUpdate, onRemove }) {
             // CHANGED: was hardcoded to 'varsity' regardless of which team you were actually viewing in
             // the app — easy to add/edit a player on the wrong team's roster without noticing. Now opens
@@ -3904,9 +3959,9 @@ service cloud.firestore {
                 // the row for any matching jersey number, and because these inputs only read defaultValue
                 // when they first appear, the JV row kept showing the varsity player's name. Clicking in
                 // and out of that box then saved the varsity name onto the JV player.
-                <div key={`${team}-${p.id}`} className={`bg-zinc-900 border border-zinc-800 rounded-lg p-2 space-y-2 ${p.active===false ? 'opacity-60' : ''}`}>
+                <div key={`${team}-${p.id}-${jerseyNum(p)}`} className={`bg-zinc-900 border border-zinc-800 rounded-lg p-2 space-y-2 ${p.active===false ? 'opacity-60' : ''}`}>
                     <div className="flex items-center gap-2">
-                        <input type="number" defaultValue={p.id} onBlur={e=>{const v=parseInt(e.target.value,10); if(!isNaN(v) && v!==p.id) onUpdate(team, p.id, {id:v});}} className="stat-input w-14" />
+                        <input type="number" defaultValue={jerseyNum(p)} onBlur={e=>{const v=parseInt(e.target.value,10); if(isNaN(v) || v===jerseyNum(p)) return; if (onUpdate(team, p.id, {id:v}) === false) e.target.value = jerseyNum(p);}} className="stat-input w-14" />
                         <input type="text" defaultValue={p.name} onBlur={e=>{const v=e.target.value.trim(); if(v && v!==p.name) onUpdate(team, p.id, {name:v});}} className="stat-input flex-1 text-left" />
                         <input type="text" defaultValue={p.pos} onBlur={e=>{const v=e.target.value.trim(); if(v!==p.pos) onUpdate(team, p.id, {pos:v});}} className="stat-input w-16" />
                         <button onClick={()=>onRemove(team, p.id)} className="stepper-btn hover:bg-red-900/50 hover:text-red-200 w-8 h-8"><Icon name="close" /></button>
