@@ -1098,6 +1098,9 @@
                 
                 const label = `${shotType} ${actionType}`.trim();
                 const logItem = { id: eventId, stat: statKey, val: pointVal, type: 'player', pid: selectedPlayer, name: '', desc: label, q: gameMeta.quarter };
+                // NEW: remember who was on the floor when points were scored, so undo can take the
+                // plus/minus back off exactly those players (subs may have happened since).
+                if (pointVal > 0) logItem.onCourt = activeLineup.map(pid => (ROSTER.find(r => r.id === pid) || {}).name).filter(Boolean);
 
                 // OPPONENT LOGIC
                 if (selectedPlayer === OPPONENT_ID) {
@@ -1278,6 +1281,15 @@
                         if (event.stat === 'fg3m') u['fg3a'] = Math.max(0, (pStats.fg3a || 0) - 1);
                         if (event.stat === 'ftm') u['fta'] = Math.max(0, (pStats.fta || 0) - 1);
                         return { ...prev, [pName]: { ...prev[pName], ...u } };
+                    });
+                }
+                // FIXED: undoing a basket now reverses the plus/minus too (it used to stay changed).
+                if (event.val > 0 && Array.isArray(event.onCourt)) {
+                    const swing = event.type === 'opp' ? -event.val : event.val;
+                    setPlusMinus(prev => {
+                        const next = { ...prev };
+                        event.onCourt.forEach(n => { next[n] = (next[n] || 0) - swing; });
+                        return next;
                     });
                 }
                 // NEW: take the points back off the quarter they were scored in.
@@ -3371,7 +3383,7 @@ service cloud.firestore {
                     <div className="text-center text-xs font-black uppercase mb-1.5">
                         {step === 'location' && <span className="text-zinc-400"><Icon name="ball" className="mr-1.5" />Tap where the shot was taken</span>}
                         {step === 'location' && firstShot && <div className="text-[11px] font-bold normal-case text-zinc-500 mt-0.5">Works for both teams. Next you pick the shooter or Opponent, then <Icon name="check" /> made or <Icon name="x" /> missed.</div>}
-                        {step === 'playerResult' && <span className={pending.isThree ? 'text-blue-400' : 'text-gold'}><Icon name="dot" className="mr-1" />{pending.isThree ? '3PT' : '2PT'} — Who, Made/Miss?</span>}
+                        {step === 'playerResult' && <><span className={pending.isThree ? 'text-blue-400' : 'text-gold'}><Icon name="dot" className="mr-1" />{pending.isThree ? '3-pointer' : '2-pointer'} — who shot it?</span><div className="text-[11px] font-bold normal-case text-zinc-500 mt-0.5">Under the shooter: <Icon name="check" /> went in, <Icon name="x" /> missed</div></>}
                         {step === 'assist' && <span className="text-green-400">Basket Made — Who Assisted?</span>}
                         {step === 'rebound' && <span className="text-white">Missed — Who Got The Rebound?</span>}
                         {step === 'oppRebound' && <span className="text-white">They Missed — Did We Get The Rebound?</span>}
@@ -3382,24 +3394,32 @@ service cloud.firestore {
                         </div></div>
                     )}
                     {step === 'playerResult' && (
-                        <div className="shot-list space-y-1.5 mt-2">
+                        // CHANGED: square tiles instead of long rows, so all 5 players AND the Opponent fit on an
+                        // iPad without scrolling (the Opponent row used to sit just below the bottom edge).
+                        // Each tile = who took the shot; tap the green check if it went in, red X if it missed.
+                        <div className="shot-list grid grid-cols-3 gap-2 mt-2 content-start">
                             {activePlayers.map(p => (
-                                <div key={p.id} className="flex items-center gap-2">
-                                    <div className="flex-1 min-w-0 bg-zinc-900 rounded-lg px-3 py-3">
-                                        <div className="text-base font-black leading-tight truncate">{displayName(p.name, activePlayers.map(x => x.name))}</div>
-                                        <div className="text-[10px] text-zinc-500 leading-none">#{p.id}</div>
+                                <div key={p.id} className="rounded-xl bg-zinc-900 border border-zinc-700 p-1.5 flex flex-col gap-1.5">
+                                    <div className="text-center min-w-0 px-0.5">
+                                        <div className="text-sm font-black leading-tight truncate">{displayName(p.name, activePlayers.map(x => x.name))}</div>
+                                        <div className="text-[10px] text-zinc-500 leading-none mt-0.5">#{jerseyNum(p)}</div>
                                     </div>
-                                    <button onClick={()=>commit(p, true)} className="bg-make rounded-lg flex items-center justify-center font-black text-white text-lg" style={{width:'56px', height:'56px', flexShrink:0}} aria-label="Made"><Icon name="check" size={28} style={{strokeWidth:3}} /></button>
-                                    <button onClick={()=>commit(p, false)} className="bg-miss rounded-lg flex items-center justify-center font-black text-white text-lg" style={{width:'56px', height:'56px', flexShrink:0}} aria-label="Missed"><Icon name="x" size={26} style={{strokeWidth:3}} /></button>
+                                    <div className="grid grid-cols-2 gap-1.5">
+                                        <button onClick={()=>commit(p, true)} className="bg-make rounded-lg flex items-center justify-center text-white" style={{height:'46px'}} aria-label={`${p.name} made`}><Icon name="check" size={24} style={{strokeWidth:3}} /></button>
+                                        <button onClick={()=>commit(p, false)} className="bg-miss rounded-lg flex items-center justify-center text-white" style={{height:'46px'}} aria-label={`${p.name} missed`}><Icon name="x" size={22} style={{strokeWidth:3}} /></button>
+                                    </div>
                                 </div>
                             ))}
                             {onOpponentCommit && (
-                                <div className="flex items-center gap-2 pt-1.5 border-t border-red-900/50">
-                                    <div className="flex-1 min-w-0 bg-red-950/60 border border-red-900 rounded-lg px-3 py-2">
-                                        <div className="text-base font-black leading-tight text-red-300">Opponent</div>
+                                <div className="rounded-xl bg-red-950/60 border border-red-800 p-1.5 flex flex-col gap-1.5">
+                                    <div className="text-center min-w-0">
+                                        <div className="text-sm font-black leading-tight text-red-300">Opponent</div>
+                                        <div className="text-[10px] text-red-400/70 leading-none mt-0.5">their shot</div>
                                     </div>
-                                    <button onClick={()=>commitOpponent(true)} className="bg-make rounded-lg flex items-center justify-center font-black text-white text-lg" style={{width:'56px', height:'56px', flexShrink:0}} aria-label="Made"><Icon name="check" size={28} style={{strokeWidth:3}} /></button>
-                                    <button onClick={()=>commitOpponent(false)} className="bg-miss rounded-lg flex items-center justify-center font-black text-white text-lg" style={{width:'56px', height:'56px', flexShrink:0}} aria-label="Missed"><Icon name="x" size={26} style={{strokeWidth:3}} /></button>
+                                    <div className="grid grid-cols-2 gap-1.5">
+                                        <button onClick={()=>commitOpponent(true)} className="bg-make rounded-lg flex items-center justify-center text-white" style={{height:'46px'}} aria-label="Opponent made"><Icon name="check" size={24} style={{strokeWidth:3}} /></button>
+                                        <button onClick={()=>commitOpponent(false)} className="bg-miss rounded-lg flex items-center justify-center text-white" style={{height:'46px'}} aria-label="Opponent missed"><Icon name="x" size={22} style={{strokeWidth:3}} /></button>
+                                    </div>
                                 </div>
                             )}
                         </div>
