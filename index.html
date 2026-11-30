@@ -1172,25 +1172,26 @@
                 setEventLog(prev => prev.map(e => e.id === t.eventId ? { ...e, oppNum: num, name: `Opp #${num}` } : e));
             };
             const updateOppPlayerStat = (num, field, val) => setOppPlayerStats(prev => ({ ...prev, [num]: { ...(prev[num] || {}), [field]: Math.max(0, val) } }));
-            // The opponent roster saved in this opponent's scouting report for the current team.
+            // NEW: opponent rosters in scouting reports are stored per team (rosters.varsity / rosters.jv,
+            // because Varsity and JV face different players) as a map keyed by jersey number. A map lets
+            // every write merge player-by-player without reading the report first, so it works offline
+            // and for stat keeper accounts, and never wipes out players someone else added.
             const scoutRosterFor = (oppName) => {
                 const r = scoutReports[slugifyOpponent(canonicalOpp(oppName))];
-                return (r && r.rosters && r.rosters[activeTeam]) || [];
+                const m = r && r.rosters && r.rosters[activeTeam];
+                return m ? mergeOppRosters([], Array.isArray(m) ? m : Object.values(m)) : [];
             };
-            // Writes a team's opponent roster into the scouting report. Rosters are kept per team
-            // (rosters.varsity / rosters.jv) because Varsity and JV face different players.
-            const writeScoutRoster = (oppName, team, list) => db.collection(COL('scoutingReports')).doc(slugifyOpponent(oppName)).set({ opp: oppName, rosters: { [team]: list } }, { merge: true });
-            // On save: merge this game's opponent roster into the report. Reads the current report
-            // first so nobody's earlier entries are lost (stat keeper accounts may not be allowed to
-            // read scouting — then it's skipped quietly; the roster is still saved with the game).
-            const carryOppRosterToScouting = async (oppName, team, roster) => {
-                if (!db || !roster.length || !oppName) return;
-                try {
-                    const doc = await db.collection(COL('scoutingReports')).doc(slugifyOpponent(oppName)).get();
-                    const existing = (doc.exists && doc.data().rosters && doc.data().rosters[team]) || [];
-                    await writeScoutRoster(oppName, team, mergeOppRosters(existing, roster));
-                } catch (e) {}
+            const scoutRosterRef = (oppName) => db.collection(COL('scoutingReports')).doc(slugifyOpponent(canonicalOpp(oppName)));
+            // A blank name is left out so it never erases a name already in the report.
+            const scoutRosterEntries = (list) => Object.fromEntries(list.map(p => [p.num, (p.name || '').trim() ? { num: p.num, name: p.name.trim() } : { num: p.num }]));
+            const addToScoutRoster = (oppName, team, list) => {
+                if (!db || !list.length || !(oppName || '').trim()) return Promise.resolve();
+                return scoutRosterRef(oppName).set({ opp: canonicalOpp(oppName), rosters: { [team]: scoutRosterEntries(list) } }, { merge: true });
             };
+            const removeFromScoutRoster = (oppName, team, num) => scoutRosterRef(oppName).update(new firebase.firestore.FieldPath('rosters', team, String(num)), firebase.firestore.FieldValue.delete());
+            // On save: this game's opponent roster goes into the report (errors ignored — e.g. a stat
+            // keeper account without scouting access; the roster is still saved with the game).
+            const carryOppRosterToScouting = (oppName, team, roster) => { addToScoutRoster(oppName, team, roster).catch(() => {}); };
 
             const handleUndo = async (event) => {
                 if(!requireEditor()) return;
@@ -2613,14 +2614,14 @@
                                 {/* NEW: their roster for the team you're viewing (Varsity and JV face different players), with
                                     points and fouls added up from every saved game against them that had their roster entered. */}
                                 {(() => {
-                                    const savedRoster = (scoutReports[scoutOppKey] && scoutReports[scoutOppKey].rosters && scoutReports[scoutOppKey].rosters[activeTeam]) || [];
+                                    const savedRoster = scoutRosterFor(selectedScoutOpp);
                                     const vsGames = games.filter(g => (g.team||'varsity') === activeTeam && slugifyOpponent(canonicalOpp(g.opp)) === scoutOppKey && (g.oppRoster||[]).length);
                                     const rows = savedRoster.map(p => {
                                         let gp = 0, pts = 0, pf = 0;
                                         vsGames.forEach(g => { if (!(g.oppRoster||[]).some(x => x.num === p.num)) return; gp++; const st = (g.oppPlayerStats||{})[p.num] || {}; pts += st.pts||0; pf += st.pf||0; });
                                         return { ...p, gp, pts, pf };
                                     }).sort((a,b) => b.pts - a.pts || (parseInt(a.num,10) - parseInt(b.num,10)));
-                                    const saveList = (list) => { if (!requireEditor()) return; writeScoutRoster(selectedScoutOpp, activeTeam, list).catch(e => showToast("Error saving roster: " + e.message, "error")); };
+                                    const onErr = e => showToast("Error saving roster: " + e.message, "error");
                                     return (
                                         <div className="bento-card space-y-2">
                                             <div className="text-sm font-black uppercase text-gold">Their {teamName(activeTeam)} roster</div>
@@ -2629,7 +2630,7 @@
                                                 <table className="w-full text-xs"><thead><tr className="text-zinc-500 border-b border-zinc-800"><th className="p-1 text-left">#</th><th className="p-1 text-left">NAME</th><th className="p-1 text-right">GP</th><th className="p-1 text-right">PTS</th><th className="p-1 text-right">PPG</th><th className="p-1 text-right">FOULS</th><th></th></tr></thead><tbody>
                                                     {rows.map(r => (
                                                         <tr key={r.num} className="border-b border-white/5"><td className="p-1 font-black">#{r.num}</td><td className="p-1 font-bold">{r.name || '—'}</td><td className="p-1 text-right">{r.gp}</td><td className="p-1 text-right">{r.pts}</td><td className="p-1 text-right">{r.gp ? (r.pts / r.gp).toFixed(1) : '—'}</td><td className="p-1 text-right">{r.pf}</td>
-                                                        <td className="p-1 text-right">{isEditor && <button onClick={()=>saveList(savedRoster.filter(sp => sp.num !== r.num))} aria-label={`Remove #${r.num}`} className="text-zinc-600 hover:text-red-400"><Icon name="close" /></button>}</td></tr>
+                                                        <td className="p-1 text-right">{isEditor && <button onClick={()=>{ if (requireEditor()) removeFromScoutRoster(selectedScoutOpp, activeTeam, r.num).catch(onErr); }} aria-label={`Remove #${r.num}`} className="text-zinc-600 hover:text-red-400"><Icon name="close" /></button>}</td></tr>
                                                     ))}
                                                 </tbody></table>
                                             )}
@@ -2637,7 +2638,7 @@
                                                 <div className="flex gap-2 pt-1">
                                                     <input type="text" inputMode="numeric" placeholder="#" value={scoutNumDraft} onChange={e=>setScoutNumDraft(e.target.value)} className="stat-input w-16" />
                                                     <input type="text" placeholder="Name (optional)" value={scoutNameDraft} onChange={e=>setScoutNameDraft(e.target.value)} className="stat-input flex-1 text-left" />
-                                                    <button onClick={()=>{ const n = scoutNumDraft.trim().replace(/^#/, ''); if (!n) return showToast("Enter their jersey number", "error"); saveList(mergeOppRosters(savedRoster, [{ num: n, name: scoutNameDraft }])); setScoutNumDraft(''); setScoutNameDraft(''); }} className="px-4 bg-zinc-700 hover:bg-zinc-600 rounded-lg font-black uppercase text-xs">Add</button>
+                                                    <button onClick={()=>{ const n = scoutNumDraft.trim().replace(/^#/, ''); if (!n) return showToast("Enter their jersey number", "error"); if (!requireEditor()) return; addToScoutRoster(selectedScoutOpp, activeTeam, [{ num: n, name: scoutNameDraft }]).catch(onErr); setScoutNumDraft(''); setScoutNameDraft(''); }} className="px-4 bg-zinc-700 hover:bg-zinc-600 rounded-lg font-black uppercase text-xs">Add</button>
                                                 </div>
                                             )}
                                         </div>
