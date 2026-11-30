@@ -640,7 +640,9 @@
             // used purely as the initial value before Firestore's first snapshot arrives, or if this
             // device is offline. See pushLive/applyLiveSnapshot and the sync effect further down.
             const defaultGameMeta = () => ({ date: localToday(), opp: '', oppScore: 0, venue: 'Home', quarter: 1 });
-            const defaultOpponentStats = () => ({ fg2m:0, fg2a:0, fg3m:0, fg3a:0, ftm:0, fta:0, to:0 });
+            // FIXED: includes reb and pf. The live game is saved with a merge, so any key missing here
+            // survived a reset — their rebounds/fouls from the last game carried into the next one.
+            const defaultOpponentStats = () => ({ fg2m:0, fg2a:0, fg3m:0, fg3a:0, ftm:0, fta:0, to:0, reb:0, pf:0 });
             const defaultTimeouts = () => ({ full: [true,true,true], thirty: [true,true] });
             const defaultPlayStats = () => ([
                 { id: 'trans', name: 'TRANSITION', att: 0, made: 0, pts: 0 },
@@ -1307,7 +1309,7 @@
                 if(!requireEditor()) return;
                 if(!(await uiConfirm("Reset this game?\n\nThis wipes every stat in the game in progress. It cannot be undone.", { confirmLabel: "Reset game", danger: true }))) return;
                 setPlayerStats({});
-                setOpponentStats({fg2m:0,fg2a:0,fg3m:0,fg3a:0,ftm:0,fta:0,to:0});
+                setOpponentStats(defaultOpponentStats());
                 setGameMeta(prev => ({ ...prev, oppScore: 0, quarter: 1 }));
                 setQuarterFouls(0);
                 setOppQuarterFouls(0);
@@ -1471,7 +1473,7 @@
                     write.catch(e => showToast("Saved game could not sync: " + e.message, "error"));
                     carryOppRosterToScouting(payload.opp, activeTeam, oppRoster);
                     showToast(navigator.onLine ? "Game Saved Successfully!" : "Game saved on this iPad. It will sync when you're back online.", "success"); 
-                    setPlayerStats({}); setOpponentStats({fg2m:0,fg2a:0,fg3m:0,fg3a:0,ftm:0,fta:0,to:0}); setEventLog([]); setQuarterFouls(0); setOppQuarterFouls(0); setTimeouts({ full: [true,true,true], thirty: [true,true] });
+                    setPlayerStats({}); setOpponentStats(defaultOpponentStats()); setEventLog([]); setQuarterFouls(0); setOppQuarterFouls(0); setTimeouts({ full: [true,true,true], thirty: [true,true] });
                     setGameMeta({ date: localToday(), opp: '', oppScore: 0, venue: 'Home', quarter: 1 }); setPlusMinus({}); setShotLog([]); setOppRoster([]); setOppPlayerStats({}); setPeriodPoints(defaultPeriodPoints()); setPendingOppTag(null); setTrackingOpponent(false); setPotgOverride(null); setEditId(null); if (!(opts && opts.stay === true) && !keeperOnly) setView('log'); 
                     // NEW: if we were only editing an old saved game, the resets above were local-only
                     // (editingHistoryRef suppressed the push). Now that editing is done, drop the
@@ -2918,7 +2920,7 @@
                                             </div>
                                             <div className="flex gap-2 w-full md:w-auto">
                                                 <button onClick={() => setViewGame(g)} className="flex-1 md:flex-none py-2 px-4 bg-zinc-800 rounded hover:bg-white hover:text-black font-bold text-xs uppercase transition"><Icon name="eye" className="mr-1.5" />View</button>
-                                                {!statKeeperMode && (<button onClick={()=>{if(!requireEditor())return;editingHistoryRef.current=true;setEditId(g.id);setGameMeta({date:g.date,opp:g.opp,oppScore:g.oppScore,venue:g.venue});setPlayStats(g.playStats||[]);setOpponentStats(g.opponentStats||{fg2m:0,fg2a:0,fg3m:0,fg3a:0,ftm:0,fta:0,to:0});setOppRoster(g.oppRoster||[]);setOppPlayerStats(g.oppPlayerStats||{});setPeriodPoints(g.periodPoints||defaultPeriodPoints());const sm={};g.stats.forEach(s=>sm[s.name]=s);setPlayerStats(sm);setView('new');}} className="flex-1 md:flex-none py-2 px-4 bg-blue-900/50 text-blue-200 rounded hover:bg-blue-600 hover:text-white font-bold text-xs uppercase transition"><Icon name="pencil" className="mr-1.5" />Edit</button>)}
+                                                {!statKeeperMode && (<button onClick={()=>{if(!requireEditor())return;editingHistoryRef.current=true;setEditId(g.id);setGameMeta({date:g.date,opp:g.opp,oppScore:g.oppScore,venue:g.venue});setPlayStats(g.playStats||[]);setOpponentStats({...defaultOpponentStats(), ...(g.opponentStats||{})});setOppRoster(g.oppRoster||[]);setOppPlayerStats(g.oppPlayerStats||{});setPeriodPoints(g.periodPoints||defaultPeriodPoints());const sm={};g.stats.forEach(s=>sm[s.name]=s);setPlayerStats(sm);setView('new');}} className="flex-1 md:flex-none py-2 px-4 bg-blue-900/50 text-blue-200 rounded hover:bg-blue-600 hover:text-white font-bold text-xs uppercase transition"><Icon name="pencil" className="mr-1.5" />Edit</button>)}
                                                 {!statKeeperMode && (<button onClick={() => deleteGame(g.id)} className="flex-1 md:flex-none py-2 px-4 bg-red-900/30 text-red-400 rounded hover:bg-red-600 hover:text-white font-bold text-xs uppercase transition"><Icon name="trash" className="mr-1.5" /></button>)}
                                             </div>
                                         </div>
