@@ -2179,9 +2179,11 @@
                             {liveHasStats && gameMeta.date && gameMeta.date !== localToday() && (
                                 <div className="bg-orange-900/30 border border-orange-600 text-orange-200 text-xs font-bold text-center py-2 rounded-lg mb-2"><Icon name="warning" className="mr-1.5" />This game in progress is from {gameMeta.date}{gameMeta.opp ? ` vs ${gameMeta.opp}` : ''}. Save it or reset it before tipoff.</div>
                             )}
-                            {activeLineup.length > 0 && activePlayers.length < activeLineup.length && (
+                            {/* CHANGED: also shows when the lineup is EMPTY (or short) — before, an empty lineup
+                                had no warning and no way to put anyone on the floor, so nothing could be logged for us. */}
+                            {ACTIVE_ROSTER.length > 0 && activePlayers.length < Math.min(5, ACTIVE_ROSTER.length) && (
                                 <div className="bg-red-900/30 border border-red-700 text-red-300 text-xs font-bold uppercase text-center py-2 rounded-lg mb-2 flex items-center justify-between gap-2 px-3">
-                                    <span><Icon name="warning" className="mr-1.5" />Only {activePlayers.length}/{activeLineup.length} starters found — a lineup slot doesn't match the current roster (probably a jersey number changed)</span>
+                                    <span><Icon name="warning" className="mr-1.5" />{activePlayers.length === 0 ? 'No one is on the floor — tap Fix Lineup to put 5 players in, then sub as needed' : `Only ${activePlayers.length}/5 players on the floor — a lineup slot doesn't match the current roster (probably a jersey number changed)`}</span>
                                     <button onClick={fixLineup} className="underline whitespace-nowrap">Fix Lineup</button>
                                 </div>
                             )}
