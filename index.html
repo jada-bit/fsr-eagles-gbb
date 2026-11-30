@@ -305,6 +305,18 @@
         const SCHEDULE_OPPONENTS = Array.from(new Set(SCHEDULE_2026_27.map(g => g.opp))).sort();
         // NEW: snaps a typed name to the schedule's spelling ("stonebridge" -> "Stone Bridge") so
         // history and scouting notes always match up.
+        // NEW: merges opponent rosters by jersey number; a newly entered name wins over a blank or
+        // older one. Sorted by number so the "who?" picker is easy to scan.
+        function mergeOppRosters(base, add) {
+            const map = new Map();
+            [...(base || []), ...(add || [])].forEach(p => {
+                const num = String(p.num).trim();
+                if (!num) return;
+                const prev = map.get(num);
+                map.set(num, { num, name: (p.name || '').trim() || (prev ? prev.name : '') });
+            });
+            return [...map.values()].sort((a, b) => (parseInt(a.num, 10) - parseInt(b.num, 10)) || a.num.localeCompare(b.num));
+        }
         const canonicalOpp = (name) => { const m = SCHEDULE_OPPONENTS.find(o => slugOpp(o) === slugOpp(name)); return m || (name || '').trim(); };
 
         // ===== NEW: GOALS DASHBOARD =====
@@ -625,6 +637,12 @@
             // NEW: shot locations tapped on the shot chart (see ShotChartPanel) — saved per game so a
             // shot heatmap can be built later. Not yet visualized anywhere, just captured for now.
             const [shotLog, setShotLogRaw] = useStickyState([], liveKey('eagles_shotlog'));
+            // NEW: the opponent's roster for THIS game only ([{ num, name }]) and their points/fouls
+            // by jersey number ({ '12': { pts, pf } }). Never touches our Varsity/JV rosters. Saved
+            // with the game, and the roster is merged into that opponent's scouting report (per team)
+            // so it's ready for the rematch. Team totals in opponentStats are unchanged.
+            const [oppRoster, setOppRosterRaw] = useStickyState([], liveKey('eagles_opp_roster'));
+            const [oppPlayerStats, setOppPlayerStatsRaw] = useStickyState({}, liveKey('eagles_opp_player_stats'));
             
             // GAME MANAGEMENT STATES
             const [timeouts, setTimeoutsRaw] = useStickyState(defaultTimeouts(), liveKey('eagles_timeouts'));
@@ -668,6 +686,8 @@
             const setOppQuarterFouls = guardedUpdate(setOppQuarterFoulsRaw, 'oppQuarterFouls');
             const setPlusMinus = guardedUpdate(setPlusMinusRaw, 'plusMinus');
             const setShotLog = guardedUpdate(setShotLogRaw, 'shotLog');
+            const setOppRoster = guardedUpdate(setOppRosterRaw, 'oppRoster');
+            const setOppPlayerStats = guardedUpdate(setOppPlayerStatsRaw, 'oppPlayerStats');
 
             // Applies a live-game document (from Firestore) straight into local state, with sensible
             // defaults for any field that doc doesn't have yet (e.g. a brand-new game).
@@ -684,6 +704,8 @@
                 setOppQuarterFoulsRaw(data.oppQuarterFouls || 0);
                 setPlusMinusRaw(data.plusMinus || {});
                 setShotLogRaw(data.shotLog || []);
+                setOppRosterRaw(data.oppRoster || []);
+                setOppPlayerStatsRaw(data.oppPlayerStats || {});
                 setPotgOverrideRaw(data.potgOverride || null);
             };
 
@@ -715,6 +737,14 @@
             // what selectedPlayer is doing moment to moment (e.g. crediting one of OUR players with the
             // rebound sets selectedPlayer to THEM, which would otherwise flip the panel back too early).
             const [trackingOpponent, setTrackingOpponent] = React.useState(false);
+            // NEW: opponent roster UI. pendingOppTag = an opponent make/foul just logged, waiting for
+            // "which of their players?" (only asked when an opponent roster has been entered).
+            const [pendingOppTag, setPendingOppTag] = React.useState(null);
+            const [showOppRoster, setShowOppRoster] = React.useState(false);
+            const [oppNumDraft, setOppNumDraft] = React.useState('');
+            const [oppNameDraft, setOppNameDraft] = React.useState('');
+            const [scoutNumDraft, setScoutNumDraft] = React.useState('');
+            const [scoutNameDraft, setScoutNameDraft] = React.useState('');
             const [subTarget, setSubTarget] = React.useState(null); 
             const [editId, setEditId] = React.useState(null);
             const [showSnapshot, setShowSnapshot] = React.useState(false);
@@ -909,24 +939,74 @@
                 }
             };
 
+            // NEW: alumni no longer hold their jersey number hostage. A player's `id` is still the
+            // unique key everything looks players up by (lineups, live stat entry, roster edits), and
+            // for active players it IS their jersey number. When a current player takes a number an
+            // alumna wore, the alumna is quietly moved to a spare internal id (1000+) and her real
+            // jersey is kept in `num` for display (see jerseyNum). Her stats are untouched — games
+            // and Profiles match players by name, not number. Ids stay unique across the whole roster.
+            const spareAlumniId = (players) => {
+                let n = 1000;
+                while (players.some(p => p.id === n)) n++;
+                return n;
+            };
+            // Moves any alumna currently keyed by `num` onto a spare id so `num` is free to use.
+            const freeNumberFromAlumni = (players, num) => players.map(p => {
+                if (p.id !== num || p.active !== false) return p;
+                return { ...p, id: spareAlumniId(players), num: jerseyNum(p) };
+            });
+
             const addRosterPlayer = (team, player) => {
                 if(!requireEditor()) return;
                 const current = rosterData[team] || [];
-                if (current.some(p => p.id === player.id)) return showToast("That jersey number is already on the roster", "error");
-                saveRoster(team, [...current, player]);
+                const holder = current.find(p => p.id === player.id && p.active !== false);
+                if (holder) return showToast(`#${player.id} is already worn by ${holder.name}`, "error");
+                saveRoster(team, [...freeNumberFromAlumni(current, player.id), player]);
                 showToast(`${player.name} added to roster`, "success");
             };
 
             const updateRosterPlayer = (team, id, fields) => {
-                if(!requireEditor()) return;
-                const current = rosterData[team] || [];
-                // NEW: block editing a player's jersey number to one that's already taken on this
-                // team's roster. Without this, two players end up sharing an id, and anything that
-                // looks a player up by id (active lineup, live stat entry) can silently grab the wrong
-                // one, or a starter can vanish from the lineup entirely if their old number is now gone.
-                if (fields.id !== undefined && fields.id !== id && current.some(p => p.id === fields.id)) {
-                    showToast("That jersey number is already taken by another player on this roster", "error");
-                    return;
+                if(!requireEditor()) return false;
+                let current = rosterData[team] || [];
+                const target = current.find(p => p.id === id);
+                if (!target) return false;
+                const isAlumni = target.active === false;
+                const activeHolder = (num) => current.find(p => p.id === num && p.active !== false && p.id !== id);
+
+                // Changing an alumna's number only changes what's displayed for her — she isn't in
+                // live games, so it can't collide with anyone. Keep her internal id as is.
+                if (isAlumni && fields.id !== undefined) {
+                    const { id: newNum, ...rest } = fields;
+                    const updated = { ...target, ...rest };
+                    if (newNum === target.id) delete updated.num; else updated.num = newNum;
+                    return saveRoster(team, current.map(p => p.id === id ? updated : p));
+                }
+
+                // Restoring an alumna to active: she needs her jersey number back as her id, so it
+                // must not be worn by a current player.
+                if (isAlumni && fields.active === true) {
+                    const num = jerseyNum(target);
+                    const holder = activeHolder(num);
+                    if (holder) {
+                        showToast(`Can't restore ${target.name} — #${num} is worn by ${holder.name}. Change ${target.name.split(' ')[0]}'s number first.`, "error");
+                        return false;
+                    }
+                    current = freeNumberFromAlumni(current.filter(p => p.id !== id), num);
+                    const restored = { ...target, ...fields, id: num };
+                    delete restored.num;
+                    return saveRoster(team, [...current, restored]);
+                }
+
+                // Changing an active player's number: block it only if another CURRENT player wears it
+                // (two active players sharing an id would let lineups / live stat entry grab the wrong
+                // one). If an alumna has it, she's moved aside automatically.
+                if (fields.id !== undefined && fields.id !== id) {
+                    const holder = activeHolder(fields.id);
+                    if (holder) {
+                        showToast(`#${fields.id} is already worn by ${holder.name}`, "error");
+                        return false;
+                    }
+                    current = freeNumberFromAlumni(current, fields.id);
                 }
                 saveRoster(team, current.map(p => p.id === id ? { ...p, ...fields } : p));
             };
@@ -984,6 +1064,8 @@
                     logItem.type = 'opp'; logItem.name = 'Opponent'; logItem.desc = `${label} ${pointVal>0?`(+${pointVal})`:''}`;
                     setEventLog(prev => [logItem, ...prev].slice(0, 30)); 
                     showToast(`Opponent: ${label}`);
+                    // NEW: if their roster is entered, ask which player scored / fouled (skippable).
+                    if (oppRoster.length && (pointVal > 0 || statKey === 'pf')) setPendingOppTag({ eventId, statKey, pts: pointVal, label: statKey === 'pf' ? 'Their foul' : `Their ${label} (+${pointVal})` });
                     setSelectedPlayer(null);
                     return;
                 }
@@ -1070,6 +1152,47 @@
                 setPendingShotStat({ statKey, pointVal, forPid: OPPONENT_ID });
             };
 
+            // NEW: opponent roster helpers (see oppRoster above).
+            const addOppPlayer = (num, name) => {
+                if (!requireEditor()) return null;
+                const n = String(num || '').trim().replace(/^#/, '');
+                if (!n) { showToast("Enter their jersey number", "error"); return null; }
+                setOppRoster(prev => mergeOppRosters(prev, [{ num: n, name: (name || '').trim() }]));
+                return n;
+            };
+            const removeOppPlayer = (num) => setOppRoster(prev => prev.filter(p => p.num !== num));
+            const tagOppEvent = (num) => {
+                const t = pendingOppTag;
+                setPendingOppTag(null);
+                if (!t || num === null || num === undefined) return;
+                setOppPlayerStats(prev => {
+                    const s = prev[num] || {};
+                    return { ...prev, [num]: { ...s, pts: (s.pts||0) + (t.pts||0), pf: (s.pf||0) + (t.statKey === 'pf' ? 1 : 0) } };
+                });
+                setEventLog(prev => prev.map(e => e.id === t.eventId ? { ...e, oppNum: num, name: `Opp #${num}` } : e));
+            };
+            const updateOppPlayerStat = (num, field, val) => setOppPlayerStats(prev => ({ ...prev, [num]: { ...(prev[num] || {}), [field]: Math.max(0, val) } }));
+            // NEW: opponent rosters in scouting reports are stored per team (rosters.varsity / rosters.jv,
+            // because Varsity and JV face different players) as a map keyed by jersey number. A map lets
+            // every write merge player-by-player without reading the report first, so it works offline
+            // and for stat keeper accounts, and never wipes out players someone else added.
+            const scoutRosterFor = (oppName) => {
+                const r = scoutReports[slugifyOpponent(canonicalOpp(oppName))];
+                const m = r && r.rosters && r.rosters[activeTeam];
+                return m ? mergeOppRosters([], Array.isArray(m) ? m : Object.values(m)) : [];
+            };
+            const scoutRosterRef = (oppName) => db.collection(COL('scoutingReports')).doc(slugifyOpponent(canonicalOpp(oppName)));
+            // A blank name is left out so it never erases a name already in the report.
+            const scoutRosterEntries = (list) => Object.fromEntries(list.map(p => [p.num, (p.name || '').trim() ? { num: p.num, name: p.name.trim() } : { num: p.num }]));
+            const addToScoutRoster = (oppName, team, list) => {
+                if (!db || !list.length || !(oppName || '').trim()) return Promise.resolve();
+                return scoutRosterRef(oppName).set({ opp: canonicalOpp(oppName), rosters: { [team]: scoutRosterEntries(list) } }, { merge: true });
+            };
+            const removeFromScoutRoster = (oppName, team, num) => scoutRosterRef(oppName).update(new firebase.firestore.FieldPath('rosters', team, String(num)), firebase.firestore.FieldValue.delete());
+            // On save: this game's opponent roster goes into the report (errors ignored — e.g. a stat
+            // keeper account without scouting access; the roster is still saved with the game).
+            const carryOppRosterToScouting = (oppName, team, roster) => { addToScoutRoster(oppName, team, roster).catch(() => {}); };
+
             const handleUndo = async (event) => {
                 if(!requireEditor()) return;
                 if(!(await uiConfirm(`Undo ${event.name} ${event.desc}?`, { confirmLabel: "Undo" }))) return;
@@ -1086,6 +1209,12 @@
                     });
                     if (event.val > 0) setGameMeta(prev => ({ ...prev, oppScore: Math.max(0, prev.oppScore - event.val) }));
                     if (event.stat === 'pf') setOppQuarterFouls(prev => Math.max(0, prev - 1));
+                    // NEW: reverse the per-player credit too, if it was tagged to one of their players.
+                    if (event.oppNum !== undefined) setOppPlayerStats(prev => {
+                        const s = prev[event.oppNum] || {};
+                        return { ...prev, [event.oppNum]: { ...s, pts: Math.max(0, (s.pts||0) - (event.val||0)), pf: Math.max(0, (s.pf||0) - (event.stat === 'pf' ? 1 : 0)) } };
+                    });
+                    if (pendingOppTag && pendingOppTag.eventId === event.id) setPendingOppTag(null);
                 } else {
                     const pName = ROSTER.find(r => r.id === event.pid).name;
                     // Decrement Team Fouls if undoing a PF
@@ -1138,6 +1267,8 @@
                 setEventLog([]);
                 setPlusMinus({});
                 setShotLog([]);
+                setOppPlayerStats({});
+                setPendingOppTag(null);
                 setTrackingOpponent(false);
                 showToast("Game Reset.", "info");
             };
@@ -1272,15 +1403,16 @@
                 // otherwise compute it automatically from the final stat line.
                 const potg = potgOverride ? { name: potgOverride, auto: false } : { name: computeAutoPOTG(stats), auto: true };
                 // CHANGED: every saved game is now tagged with the active team and season.
-                const payload = { ...gameMeta, opp: canonicalOpp(gameMeta.opp), team: activeTeam, season: activeSeason, teamScore: tScore, stats, opponentStats, playStats, plusMinus, shotLog, potg, result: tScore > gameMeta.oppScore ? 'W' : 'L', updatedAt: firebase.firestore.FieldValue.serverTimestamp() };
+                const payload = { ...gameMeta, opp: canonicalOpp(gameMeta.opp), team: activeTeam, season: activeSeason, teamScore: tScore, stats, opponentStats, oppRoster, oppPlayerStats, playStats, plusMinus, shotLog, potg, result: tScore > gameMeta.oppScore ? 'W' : 'L', updatedAt: firebase.firestore.FieldValue.serverTimestamp() };
                 try { 
                     // NEW: don't wait on the network. The write lands on this device right away and syncs
                     // when the connection is back, so Save Game never hangs on bad gym wifi.
                     const write = editId ? db.collection(COL('games')).doc(editId).update(payload) : db.collection(COL('games')).doc().set(payload);
                     write.catch(e => showToast("Saved game could not sync: " + e.message, "error"));
+                    carryOppRosterToScouting(payload.opp, activeTeam, oppRoster);
                     showToast(navigator.onLine ? "Game Saved Successfully!" : "Game saved on this iPad. It will sync when you're back online.", "success"); 
                     setPlayerStats({}); setOpponentStats({fg2m:0,fg2a:0,fg3m:0,fg3a:0,ftm:0,fta:0,to:0}); setEventLog([]); setQuarterFouls(0); setOppQuarterFouls(0); setTimeouts({ full: [true,true,true], thirty: [true,true] });
-                    setGameMeta({ date: localToday(), opp: '', oppScore: 0, venue: 'Home', quarter: 1 }); setPlusMinus({}); setShotLog([]); setTrackingOpponent(false); setPotgOverride(null); setEditId(null); if (!(opts && opts.stay === true) && !keeperOnly) setView('log'); 
+                    setGameMeta({ date: localToday(), opp: '', oppScore: 0, venue: 'Home', quarter: 1 }); setPlusMinus({}); setShotLog([]); setOppRoster([]); setOppPlayerStats({}); setPendingOppTag(null); setTrackingOpponent(false); setPotgOverride(null); setEditId(null); if (!(opts && opts.stay === true) && !keeperOnly) setView('log'); 
                     // NEW: if we were only editing an old saved game, the resets above were local-only
                     // (editingHistoryRef suppressed the push). Now that editing is done, drop the
                     // suppression and pull in whatever the real live game currently looks like.
@@ -1861,11 +1993,50 @@
             const trendSummaries = getTrendSummaries();
             const practiceFocus = getPracticeFocus();
             const scoutOppKey = selectedScoutOpp ? slugifyOpponent(selectedScoutOpp) : null;
-            const scoutNotesForOpp = scoutOppKey && scoutReports[scoutOppKey] ? [...scoutReports[scoutOppKey].notes].sort((a,b)=>new Date(b.date)-new Date(a.date)) : [];
+            const scoutNotesForOpp = scoutOppKey && scoutReports[scoutOppKey] ? [...(scoutReports[scoutOppKey].notes || [])].sort((a,b)=>new Date(b.date)-new Date(a.date)) : [];
 
             return (
                 <div className={`${view === 'live' ? 'pb-2 p-2 md:px-3' : 'pb-24 p-4'} max-w-7xl mx-auto`}>
                     <div className="toast-container">{toasts.map(t => <div key={t.id} className={`toast toast-${t.type}`}>{t.msg}</div>)}</div>
+
+                            {/* NEW: opponent roster for this game — enter before tip-off, or load it from the scouting report. */}
+                            {showOppRoster && (() => {
+                                const saved = isAdmin ? scoutRosterFor(gameMeta.opp) : [];
+                                const notLoaded = saved.filter(sp => !oppRoster.some(p => p.num === sp.num));
+                                return (
+                                <div className="fixed inset-0 z-[100] bg-black/80 flex items-center justify-center p-4" onClick={()=>setShowOppRoster(false)}>
+                                    <div className="bg-zinc-900 border border-zinc-700 rounded-2xl p-5 w-full max-w-xl max-h-[90vh] overflow-y-auto" onClick={e=>e.stopPropagation()}>
+                                        <div className="text-xl font-black uppercase">Their roster{(gameMeta.opp||'').trim() ? ` — ${gameMeta.opp}` : ''}</div>
+                                        <div className="text-xs text-zinc-400 mb-3">For this game only. Once it's entered, their made shots, made free throws and fouls ask which player. Saved to the scouting report when you save the game.</div>
+                                        {notLoaded.length > 0 && (
+                                            <button onClick={()=>setOppRoster(prev => mergeOppRosters(prev, saved))} className="w-full mb-3 py-2 bg-gold text-black rounded-lg font-black uppercase text-xs">Load {notLoaded.length} player{notLoaded.length===1?'':'s'} from the scouting report</button>
+                                        )}
+                                        <div className="space-y-1">
+                                            {oppRoster.length === 0 && <div className="text-sm text-zinc-500 italic text-center py-3">No players yet. Numbers are enough — names are optional.</div>}
+                                            {oppRoster.map(p => {
+                                                const ps = oppPlayerStats[p.num] || {};
+                                                return (
+                                                    <div key={p.num} className="flex items-center gap-2 bg-black/40 rounded-lg px-3 py-2">
+                                                        <div className="w-12 font-black text-lg">#{p.num}</div>
+                                                        <div className="flex-1 text-sm font-bold truncate">{p.name || <span className="text-zinc-600 italic">no name</span>}</div>
+                                                        <div className="text-xs text-zinc-300 w-14 text-right">{ps.pts||0} pts</div>
+                                                        <div className={`text-xs w-16 text-right ${(ps.pf||0) >= 4 ? 'text-red-400 font-black' : 'text-zinc-400'}`}>{ps.pf||0} fouls</div>
+                                                        <button onClick={()=>removeOppPlayer(p.num)} aria-label={`Remove #${p.num}`} className="text-zinc-600 hover:text-red-400 w-8"><Icon name="close" /></button>
+                                                    </div>
+                                                );
+                                            })}
+                                        </div>
+                                        <div className="flex gap-2 mt-3">
+                                            <input type="text" inputMode="numeric" placeholder="#" value={oppNumDraft} onChange={e=>setOppNumDraft(e.target.value)} className="stat-input w-16" />
+                                            <input type="text" placeholder="Name (optional)" value={oppNameDraft} onChange={e=>setOppNameDraft(e.target.value)} onKeyDown={e=>{ if (e.key==='Enter' && addOppPlayer(oppNumDraft, oppNameDraft)) { setOppNumDraft(''); setOppNameDraft(''); } }} className="stat-input flex-1 text-left" />
+                                            <button onClick={()=>{ if (addOppPlayer(oppNumDraft, oppNameDraft)) { setOppNumDraft(''); setOppNameDraft(''); } }} className="px-4 bg-zinc-700 hover:bg-zinc-600 rounded-lg font-black uppercase text-xs">Add</button>
+                                        </div>
+                                        <button onClick={()=>setShowOppRoster(false)} className="w-full mt-4 py-3 bg-zinc-800 text-zinc-300 font-bold rounded-xl">Done</button>
+                                    </div>
+                                </div>
+                                );
+                            })()}
+
 
                     {/* CHANGED: on the live game the top bar shrinks to one slim row (logo, menus, Varsity/JV) so the court gets the room */}
                     <div className={`flex justify-between items-center bg-zinc-900 rounded-xl border border-white/10 sticky top-2 z-50 shadow-xl no-print ${view === 'live' ? 'flex-row gap-3 px-2 py-1.5 mb-2' : 'flex-col md:flex-row p-4 mb-4'}`}>
@@ -2039,6 +2210,33 @@
                                 </div>
                             )}
 
+                            {/* NEW: "which of their players?" after an opponent make or foul (only when their roster is entered). */}
+                            {pendingOppTag && (
+                                <div className="fixed inset-0 z-[100] bg-black/80 flex items-center justify-center p-4" onClick={()=>tagOppEvent(null)}>
+                                    <div className="bg-zinc-900 border border-red-800 rounded-2xl p-5 w-full max-w-xl" onClick={e=>e.stopPropagation()}>
+                                        <div className="text-center text-2xl font-black uppercase mb-1 text-red-300">{pendingOppTag.label}</div>
+                                        <div className="text-center text-sm text-zinc-400 mb-4">Which player? Tap Skip if you didn't see.</div>
+                                        <div className="grid grid-cols-3 sm:grid-cols-4 gap-3">
+                                            {oppRoster.map(p => {
+                                                const ps = oppPlayerStats[p.num] || {};
+                                                return (
+                                                    <button key={p.num} onClick={()=>tagOppEvent(p.num)} className="bg-zinc-800 hover:bg-red-700 rounded-xl py-3 px-2 text-center" style={{minHeight:'72px'}}>
+                                                        <div className="text-2xl font-black leading-tight">#{p.num}</div>
+                                                        {p.name && <div className="text-xs text-zinc-300 truncate">{p.name.split(' ')[0]}</div>}
+                                                        <div className={`text-[11px] ${pendingOppTag.statKey==='pf' && (ps.pf||0) >= 3 ? 'text-red-400 font-bold' : 'text-zinc-500'}`}>{pendingOppTag.statKey==='pf' ? `${ps.pf||0} fouls` : `${ps.pts||0} pts`}</div>
+                                                    </button>
+                                                );
+                                            })}
+                                        </div>
+                                        <div className="flex gap-2 mt-4">
+                                            <input type="text" inputMode="numeric" placeholder="Other #" value={oppNumDraft} onChange={e=>setOppNumDraft(e.target.value)} className="stat-input flex-1" />
+                                            <button onClick={()=>{ const n = addOppPlayer(oppNumDraft, ''); if (n) { setOppNumDraft(''); tagOppEvent(n); } }} className="px-4 bg-zinc-700 hover:bg-zinc-600 rounded-xl font-black uppercase text-xs">Add + tag</button>
+                                        </div>
+                                        <button onClick={()=>tagOppEvent(null)} className="w-full mt-3 py-3 bg-zinc-800 text-zinc-300 font-bold rounded-xl">Skip</button>
+                                    </div>
+                                </div>
+                            )}
+
                             {/* COACH HUD */}
                             <div className="coach-hud">
                                 <div className="q-selector" style={{gridColumn:'span 2'}}>{Array.from({length: Math.min(8, Math.max(5, gameMeta.quarter + 1))}, (_, i) => i + 1).map(q=><button key={q} onClick={()=>changeQuarter(q)} className={`q-btn ${gameMeta.quarter===q?'active':''}`}>{periodLabel(q)}</button>)}</div>
@@ -2106,7 +2304,7 @@
                                     <div className="keypad-row"><button onClick={() => startAction('reb', 0, 'Rebound')} className="kb-stat-btn bg-action" style={{minHeight:'48px'}}>REBOUND</button><button onClick={() => startAction('ast', 0, 'Assist')} className="kb-stat-btn bg-action" style={{minHeight:'48px'}}>ASSIST</button><button onClick={() => startAction('stl', 0, 'Steal')} className="kb-stat-btn bg-action" style={{minHeight:'48px'}}>STEAL</button></div>
                                     <div className="keypad-row"><button onClick={() => startAction('blk', 0, 'Block')} className="kb-stat-btn bg-action" style={{minHeight:'48px'}}>BLOCK</button><button onClick={() => startAction('to', 0, 'Turnover')} className="kb-stat-btn bg-neg" style={{minHeight:'48px'}}>TURNOVER</button><button onClick={() => startAction('pf', 0, 'Foul')} className="kb-stat-btn bg-neg" style={{minHeight:'48px'}}>FOUL</button></div>
                                     <div className="opp-pad">
-                                        <div className="text-[10px] font-black uppercase text-red-400 text-center">Opponent (one tap)</div>
+                                        <div className="flex items-center justify-between gap-2"><div className="text-[10px] font-black uppercase text-red-400">Opponent</div><button onClick={()=>setShowOppRoster(true)} className="px-3 py-1 rounded-full bg-zinc-800 border border-zinc-700 text-zinc-200 text-[11px] font-black uppercase">{oppRoster.length ? `Their roster (${oppRoster.length})` : '+ Their roster'}</button></div>
                                         <div className="keypad-row"><button onClick={() => logOpponentAction('ftm', 1)} className="kb-stat-btn bg-make" style={{minHeight:'48px'}}>THEIR FT MADE</button><button onClick={() => logOpponentAction('fta')} className="kb-stat-btn bg-miss" style={{minHeight:'48px'}}>THEIR FT MISSED</button></div>
                                         <div className="keypad-row"><button onClick={() => logOpponentAction('to')} className="kb-stat-btn bg-neg" style={{minHeight:'48px'}}>THEIR TURNOVER</button><button onClick={() => logOpponentAction('pf')} className="kb-stat-btn bg-neg" style={{minHeight:'48px'}}>THEIR FOUL</button></div>
                                     </div>
@@ -2135,6 +2333,21 @@
                                     <h3 className="font-black text-gold uppercase mb-4">Stat Correction Table</h3>
                                     <div className="overflow-x-auto"><table className="w-full text-xs"><thead><tr className="text-zinc-500 border-b border-zinc-800"><th className="p-2 text-left">PLAYER</th>{STAT_FIELDS.map(f=><th key={f} className="p-1 uppercase text-center">{f.replace('fg','').replace('m','')}</th>)}</tr></thead><tbody>{getStatsRoster().map(p=>{const s=playerStats[p.name]||{};return(<tr key={p.id} className="border-b border-white/5"><td className="p-2 font-bold whitespace-nowrap">{p.name}</td>{STAT_FIELDS.map(f=><td key={f} className="p-1"><div className="flex items-center gap-1"><button onClick={() => updatePlayerStat(p.name, f, (s[f]||0) - 1)} className="stepper-btn hover:bg-red-900/50 hover:text-red-200">-</button><input type="number" className="stat-input text-center bg-transparent border-0 p-0" value={s[f]||0} readOnly /><button onClick={() => updatePlayerStat(p.name, f, (s[f]||0) + 1)} className="stepper-btn hover:bg-green-900/50 hover:text-green-200">+</button></div></td>)}</tr>)})}</tbody></table></div>
                                 </div>
+                            </div>
+                            {/* NEW: opponent players (points & fouls), only when their roster was entered. */}
+                            <div className="bento-card space-y-3">
+                                <div className="flex items-center justify-between gap-2">
+                                    <h3 className="font-black text-red-300 uppercase">Their players</h3>
+                                    <button onClick={()=>setShowOppRoster(true)} className="py-1.5 px-3 bg-zinc-800 hover:bg-zinc-700 rounded font-black uppercase text-[11px]">{oppRoster.length ? 'Edit their roster' : '+ Add their roster'}</button>
+                                </div>
+                                {oppRoster.length === 0 ? <div className="text-xs text-zinc-500 italic">No opponent roster for this game.</div> : (
+                                    <div className="overflow-x-auto"><table className="w-full text-xs"><thead><tr className="text-zinc-500 border-b border-zinc-800"><th className="p-2 text-left">#</th><th className="p-2 text-left">NAME</th><th className="p-1 text-center">PTS</th><th className="p-1 text-center">FOULS</th></tr></thead><tbody>
+                                        {oppRoster.map(p => { const ps = oppPlayerStats[p.num] || {}; return (
+                                            <tr key={p.num} className="border-b border-white/5"><td className="p-2 font-black">#{p.num}</td><td className="p-2 font-bold whitespace-nowrap">{p.name || '—'}</td>
+                                            {['pts','pf'].map(f => <td key={f} className="p-1"><div className="flex items-center justify-center gap-1"><button onClick={()=>updateOppPlayerStat(p.num, f, (ps[f]||0) - 1)} className="stepper-btn hover:bg-red-900/50 hover:text-red-200">-</button><input type="number" className="stat-input text-center bg-transparent border-0 p-0" value={ps[f]||0} readOnly /><button onClick={()=>updateOppPlayerStat(p.num, f, (ps[f]||0) + 1)} className="stepper-btn hover:bg-green-900/50 hover:text-green-200">+</button></div></td>)}</tr>
+                                        ); })}
+                                    </tbody></table></div>
+                                )}
                             </div>
                             {/* NEW: Player of the Game — auto-suggested, overridable before saving. */}
                             <div className="bento-card border-t-4 border-gold flex flex-col md:flex-row items-center gap-3">
@@ -2398,6 +2611,40 @@
                                     <button onClick={()=>addScoutNote(selectedScoutOpp, scoutAuthor, scoutNoteDraft, scoutSection)} className="w-full py-3 bg-gold hover:bg-white text-black font-black uppercase text-xs rounded-lg">+ Add to {scoutSection}</button>
                                 </div>
 
+                                {/* NEW: their roster for the team you're viewing (Varsity and JV face different players), with
+                                    points and fouls added up from every saved game against them that had their roster entered. */}
+                                {(() => {
+                                    const savedRoster = scoutRosterFor(selectedScoutOpp);
+                                    const vsGames = games.filter(g => (g.team||'varsity') === activeTeam && slugifyOpponent(canonicalOpp(g.opp)) === scoutOppKey && (g.oppRoster||[]).length);
+                                    const rows = savedRoster.map(p => {
+                                        let gp = 0, pts = 0, pf = 0;
+                                        vsGames.forEach(g => { if (!(g.oppRoster||[]).some(x => x.num === p.num)) return; gp++; const st = (g.oppPlayerStats||{})[p.num] || {}; pts += st.pts||0; pf += st.pf||0; });
+                                        return { ...p, gp, pts, pf };
+                                    }).sort((a,b) => b.pts - a.pts || (parseInt(a.num,10) - parseInt(b.num,10)));
+                                    const onErr = e => showToast("Error saving roster: " + e.message, "error");
+                                    return (
+                                        <div className="bento-card space-y-2">
+                                            <div className="text-sm font-black uppercase text-gold">Their {teamName(activeTeam)} roster</div>
+                                            <div className="text-[11px] text-zinc-500">Fills in automatically when a game with their roster entered is saved. Totals come from {vsGames.length} game{vsGames.length===1?'':'s'}.</div>
+                                            {rows.length === 0 ? <div className="text-xs text-zinc-500 italic">No players yet.</div> : (
+                                                <table className="w-full text-xs"><thead><tr className="text-zinc-500 border-b border-zinc-800"><th className="p-1 text-left">#</th><th className="p-1 text-left">NAME</th><th className="p-1 text-right">GP</th><th className="p-1 text-right">PTS</th><th className="p-1 text-right">PPG</th><th className="p-1 text-right">FOULS</th><th></th></tr></thead><tbody>
+                                                    {rows.map(r => (
+                                                        <tr key={r.num} className="border-b border-white/5"><td className="p-1 font-black">#{r.num}</td><td className="p-1 font-bold">{r.name || '—'}</td><td className="p-1 text-right">{r.gp}</td><td className="p-1 text-right">{r.pts}</td><td className="p-1 text-right">{r.gp ? (r.pts / r.gp).toFixed(1) : '—'}</td><td className="p-1 text-right">{r.pf}</td>
+                                                        <td className="p-1 text-right">{isEditor && <button onClick={()=>{ if (requireEditor()) removeFromScoutRoster(selectedScoutOpp, activeTeam, r.num).catch(onErr); }} aria-label={`Remove #${r.num}`} className="text-zinc-600 hover:text-red-400"><Icon name="close" /></button>}</td></tr>
+                                                    ))}
+                                                </tbody></table>
+                                            )}
+                                            {isEditor && (
+                                                <div className="flex gap-2 pt-1">
+                                                    <input type="text" inputMode="numeric" placeholder="#" value={scoutNumDraft} onChange={e=>setScoutNumDraft(e.target.value)} className="stat-input w-16" />
+                                                    <input type="text" placeholder="Name (optional)" value={scoutNameDraft} onChange={e=>setScoutNameDraft(e.target.value)} className="stat-input flex-1 text-left" />
+                                                    <button onClick={()=>{ const n = scoutNumDraft.trim().replace(/^#/, ''); if (!n) return showToast("Enter their jersey number", "error"); if (!requireEditor()) return; addToScoutRoster(selectedScoutOpp, activeTeam, [{ num: n, name: scoutNameDraft }]).catch(onErr); setScoutNumDraft(''); setScoutNameDraft(''); }} className="px-4 bg-zinc-700 hover:bg-zinc-600 rounded-lg font-black uppercase text-xs">Add</button>
+                                                </div>
+                                            )}
+                                        </div>
+                                    );
+                                })()}
+
                                 {/* NEW: the report, grouped into the five sections. Notes from a first meeting stay here for the rematch. */}
                                 <div className="space-y-4">
                                     {scoutNotesForOpp.length === 0 && <div className="text-center text-zinc-500 italic py-8">No notes yet for {selectedScoutOpp}. Pick a section and add the first one above.</div>}
@@ -2556,7 +2803,7 @@
 
                     {view === 'profiles' && (
                         <div className="animate-slideIn">
-                            <div className="mb-4 overflow-x-auto pb-2 no-print"><div className="flex gap-2">{[...ROSTER].sort((a,b)=>(a.active===false?1:0)-(b.active===false?1:0)).map(p=>(<button key={p.id} onClick={()=>setSelectedProfile(p.name)} className={`px-4 py-2 rounded-lg text-xs font-bold uppercase whitespace-nowrap border transition ${selectedProfile===p.name?'bg-white text-black border-white':(p.active===false?'bg-black text-zinc-600 border-zinc-900 opacity-60':'bg-black text-zinc-500 border-zinc-800')}`}>#{p.id} {p.name}{p.active===false ? <Icon name="gradcap" className="ml-1" /> : ''}{p.grad ? ` '${String(p.grad).slice(-2)}` : ''}</button>))}</div></div>
+                            <div className="mb-4 overflow-x-auto pb-2 no-print"><div className="flex gap-2">{[...ROSTER].sort((a,b)=>(a.active===false?1:0)-(b.active===false?1:0)).map(p=>(<button key={p.id} onClick={()=>setSelectedProfile(p.name)} className={`px-4 py-2 rounded-lg text-xs font-bold uppercase whitespace-nowrap border transition ${selectedProfile===p.name?'bg-white text-black border-white':(p.active===false?'bg-black text-zinc-600 border-zinc-900 opacity-60':'bg-black text-zinc-500 border-zinc-800')}`}>#{jerseyNum(p)} {p.name}{p.active===false ? <Icon name="gradcap" className="ml-1" /> : ''}{p.grad ? ` '${String(p.grad).slice(-2)}` : ''}</button>))}</div></div>
                             {/* NEW: Season vs. career (all-time, this team) totals toggle. */}
                             <div className="mb-6 no-print flex gap-1 bg-zinc-900 border border-zinc-800 rounded-full p-1 w-fit">
                                 <button onClick={()=>setProfileScope('season')} className={`nav-btn ${profileScope==='season'?'active-nav':'inactive-nav'}`}>{activeSeason} Season</button>
@@ -2567,7 +2814,7 @@
                             ) : (
                             <>
                             <div className="print-header"><h1 className="text-4xl font-black uppercase">{profileScope==='career' ? 'Career Stat Sheet' : 'Season Stat Sheet'}</h1><p className="text-lg">{selectedProfile}{profileScope==='career' ? '' : ` • ${activeSeason}`}</p></div>
-                            <div className="bento-card relative overflow-hidden mb-6"><div className="absolute top-0 right-0 p-8 opacity-10 font-black italic text-9xl">{playerInfo.id}</div><div className="relative z-10 flex justify-between items-end"><div><h2 className="text-4xl md:text-6xl font-black italic uppercase leading-none">{playerInfo.name}</h2><div className="mt-2 text-sm font-bold text-zinc-500">{profile.totals.gp} Games • {profile.totals.pts} Pts</div></div><button onClick={()=>window.print()} className="no-print bg-white text-black px-6 py-2 rounded-full font-bold uppercase text-xs hover:bg-gold transition shadow-lg"><Icon name="printer" className="mr-1.5" />PDF</button></div></div>
+                            <div className="bento-card relative overflow-hidden mb-6"><div className="absolute top-0 right-0 p-8 opacity-10 font-black italic text-9xl">{jerseyNum(playerInfo)}</div><div className="relative z-10 flex justify-between items-end"><div><h2 className="text-4xl md:text-6xl font-black italic uppercase leading-none">{playerInfo.name}</h2><div className="mt-2 text-sm font-bold text-zinc-500">{profile.totals.gp} Games • {profile.totals.pts} Pts</div></div><button onClick={()=>window.print()} className="no-print bg-white text-black px-6 py-2 rounded-full font-bold uppercase text-xs hover:bg-gold transition shadow-lg"><Icon name="printer" className="mr-1.5" />PDF</button></div></div>
                             <div className="grid grid-cols-2 md:grid-cols-6 gap-4 mb-6"><StatBox label="PPG" val={profile.avgs.ppg} color="text-gold" /><StatBox label="eFG%" val={profile.pcts.eFG+'%'} color="text-blue-400" /><StatBox label="TS%" val={profile.pcts.TS+'%'} color="text-purple-400" /><StatBox label="RPG" val={profile.avgs.rpg} /><StatBox label="APG" val={profile.avgs.apg} /><StatBox label="FG%" val={profile.pcts.fg+'%'} /></div>
                             
                             <div className="bento-card mb-6 border-l-4 border-blue-400"><h3 className="text-xs font-bold text-zinc-500 uppercase mb-2"><Icon name="bulb" className="mr-1.5" />Metric Decoder</h3><div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs"><div><span className="font-bold text-blue-400">eFG% (Effective FG%):</span> Adjusts for the fact that a 3-pointer is worth 50% more than a 2-pointer. <br/><span className="text-zinc-500 italic">Formula: (FGM + 0.5 * 3PM) / FGA</span></div><div><span className="font-bold text-purple-400">TS% (True Shooting %):</span> The gold standard for efficiency. Includes 2s, 3s, and Free Throws. <br/><span className="text-zinc-500 italic">Formula: PTS / (2 * (FGA + 0.44 * FTA))</span></div></div></div>
@@ -2608,7 +2855,7 @@
                                             </div>
                                             <div className="flex gap-2 w-full md:w-auto">
                                                 <button onClick={() => setViewGame(g)} className="flex-1 md:flex-none py-2 px-4 bg-zinc-800 rounded hover:bg-white hover:text-black font-bold text-xs uppercase transition"><Icon name="eye" className="mr-1.5" />View</button>
-                                                {!statKeeperMode && (<button onClick={()=>{if(!requireEditor())return;editingHistoryRef.current=true;setEditId(g.id);setGameMeta({date:g.date,opp:g.opp,oppScore:g.oppScore,venue:g.venue});setPlayStats(g.playStats||[]);setOpponentStats(g.opponentStats||{fg2m:0,fg2a:0,fg3m:0,fg3a:0,ftm:0,fta:0,to:0});const sm={};g.stats.forEach(s=>sm[s.name]=s);setPlayerStats(sm);setView('new');}} className="flex-1 md:flex-none py-2 px-4 bg-blue-900/50 text-blue-200 rounded hover:bg-blue-600 hover:text-white font-bold text-xs uppercase transition"><Icon name="pencil" className="mr-1.5" />Edit</button>)}
+                                                {!statKeeperMode && (<button onClick={()=>{if(!requireEditor())return;editingHistoryRef.current=true;setEditId(g.id);setGameMeta({date:g.date,opp:g.opp,oppScore:g.oppScore,venue:g.venue});setPlayStats(g.playStats||[]);setOpponentStats(g.opponentStats||{fg2m:0,fg2a:0,fg3m:0,fg3a:0,ftm:0,fta:0,to:0});setOppRoster(g.oppRoster||[]);setOppPlayerStats(g.oppPlayerStats||{});const sm={};g.stats.forEach(s=>sm[s.name]=s);setPlayerStats(sm);setView('new');}} className="flex-1 md:flex-none py-2 px-4 bg-blue-900/50 text-blue-200 rounded hover:bg-blue-600 hover:text-white font-bold text-xs uppercase transition"><Icon name="pencil" className="mr-1.5" />Edit</button>)}
                                                 {!statKeeperMode && (<button onClick={() => deleteGame(g.id)} className="flex-1 md:flex-none py-2 px-4 bg-red-900/30 text-red-400 rounded hover:bg-red-600 hover:text-white font-bold text-xs uppercase transition"><Icon name="trash" className="mr-1.5" /></button>)}
                                             </div>
                                         </div>
@@ -3874,6 +4121,11 @@ service cloud.firestore {
             );
         }
 
+        // NEW: the jersey number to SHOW for a player. Normally that's her id; an alumna whose number
+        // has since been given to a current player keeps her real number in `num` (see
+        // freeNumberFromAlumni in App).
+        function jerseyNum(p) { return (p && p.num !== undefined) ? p.num : (p ? p.id : undefined); }
+
         function RosterManager({ rosterData, rosterLoaded, initialTeam, onAdd, onUpdate, onRemove }) {
             // CHANGED: was hardcoded to 'varsity' regardless of which team you were actually viewing in
             // the app — easy to add/edit a player on the wrong team's roster without noticing. Now opens
@@ -3904,9 +4156,9 @@ service cloud.firestore {
                 // the row for any matching jersey number, and because these inputs only read defaultValue
                 // when they first appear, the JV row kept showing the varsity player's name. Clicking in
                 // and out of that box then saved the varsity name onto the JV player.
-                <div key={`${team}-${p.id}`} className={`bg-zinc-900 border border-zinc-800 rounded-lg p-2 space-y-2 ${p.active===false ? 'opacity-60' : ''}`}>
+                <div key={`${team}-${p.id}-${jerseyNum(p)}`} className={`bg-zinc-900 border border-zinc-800 rounded-lg p-2 space-y-2 ${p.active===false ? 'opacity-60' : ''}`}>
                     <div className="flex items-center gap-2">
-                        <input type="number" defaultValue={p.id} onBlur={e=>{const v=parseInt(e.target.value,10); if(!isNaN(v) && v!==p.id) onUpdate(team, p.id, {id:v});}} className="stat-input w-14" />
+                        <input type="number" defaultValue={jerseyNum(p)} onBlur={e=>{const v=parseInt(e.target.value,10); if(isNaN(v) || v===jerseyNum(p)) return; if (onUpdate(team, p.id, {id:v}) === false) e.target.value = jerseyNum(p);}} className="stat-input w-14" />
                         <input type="text" defaultValue={p.name} onBlur={e=>{const v=e.target.value.trim(); if(v && v!==p.name) onUpdate(team, p.id, {name:v});}} className="stat-input flex-1 text-left" />
                         <input type="text" defaultValue={p.pos} onBlur={e=>{const v=e.target.value.trim(); if(v!==p.pos) onUpdate(team, p.id, {pos:v});}} className="stat-input w-16" />
                         <button onClick={()=>onRemove(team, p.id)} className="stepper-btn hover:bg-red-900/50 hover:text-red-200 w-8 h-8"><Icon name="close" /></button>
