@@ -548,7 +548,10 @@
         const NAV_GROUPS = [
             { name: 'Game', tabs: ['live', 'log', 'new'] },
             { name: 'Analyze', tabs: ['clipboard', 'stats', 'profiles', 'trends', 'tactics', 'season report'] },
-            { name: 'Prepare', tabs: ['goals', 'scout', 'practice', 'playbook', 'ask coach'] },
+            // CHANGED: Goals, Scout, Practice focus and Ask coach are hidden — the staff doesn't use them.
+            // Their saved data stays in the database untouched; adding a tab name back here restores it.
+            // Opponent rosters are still saved per school and still load into the live game.
+            { name: 'Playbook', tabs: ['playbook'] },
             { name: 'Settings', tabs: ['admin'] } // shown as the gear button, not a main tab
         ];
         const TAB_LABELS = { playbook: 'Playbook', goals: 'Goals', live: 'Live game', log: 'Game log', new: 'Edit box score', stats: 'Stats', trends: 'Trends', profiles: 'Players', 'season report': 'Season report', scout: 'Scout', practice: 'Practice focus', tactics: 'Lineups & shots', clipboard: 'Season overview', 'ask coach': 'Ask coach', admin: 'Settings' };
@@ -3376,20 +3379,6 @@ service cloud.firestore {
                                 {insights.currentRun && (
                                     <div className={`rounded-lg p-3 mb-4 text-center font-black uppercase text-sm ${insights.currentRun.isUs ? 'bg-green-900/30 border border-green-700 text-green-300' : 'bg-red-900/30 border border-red-700 text-red-300'}`}>
                                         <Icon name={insights.currentRun.isUs ? 'flame' : 'warning'} className="mr-1.5" />{insights.currentRun.isUs ? 'We\'re' : 'Opponent is'} on a {insights.currentRun.points}-0 run ({insights.currentRun.baskets} straight baskets)
-                                    </div>
-                                )}
-
-                                {isAdmin && goalRows.some(r => r.metric) && (
-                                    <div className="mb-4">
-                                        <div className="text-[10px] font-black text-gold uppercase tracking-widest mb-1">Goals this game</div>
-                                        <div className="space-y-1">
-                                            {goalRows.filter(r => r.metric).map(r => { const v = aggregateMetric(r.metric, [liveGameForGoals]); const st = goalStatus(r.metric, v, r.goal.target); return (
-                                                <div key={r.i} className={`flex justify-between items-center px-3 py-2 rounded-lg border text-sm ${st ? STATUS_STYLE[st] : 'border-zinc-700 text-zinc-300'}`}>
-                                                    <span className="font-bold">{r.goal.text || r.metric.label}</span>
-                                                    <span className="font-black">{fmtMetric(r.metric, v)}{r.goal.target !== '' ? ` / ${r.goal.target}${r.metric.fmt === 'pct' ? '%' : ''}` : ''}</span>
-                                                </div>
-                                            ); })}
-                                        </div>
                                     </div>
                                 )}
 
