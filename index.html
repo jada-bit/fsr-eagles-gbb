@@ -64,7 +64,7 @@
         .score-val { font-size: 3rem; font-weight: 900; line-height: 1; text-align: center; }
         .score-label { font-size: 0.7rem; font-weight: 900; letter-spacing: 2px; color: #888; text-transform: uppercase; }
         
-        .coach-hud { display: grid; grid-template-columns: repeat(6, 1fr) auto auto; gap: 6px; padding: 8px; background: #111; border-bottom: 1px solid #333; align-items: center; }
+        .coach-hud { display: grid; grid-template-columns: repeat(6, 1fr) auto auto auto; gap: 6px; padding: 8px; background: #111; border-bottom: 1px solid #333; align-items: center; }
         .hud-box { text-align: center; background: #222; padding: 6px; border-radius: 6px; border: 1px solid #333; position: relative; }
         .hud-label { font-size: 11px; font-weight: 900; color: #888; text-transform: uppercase; }
         .hud-val { font-size: 20px; font-weight: 900; color: white; }
@@ -255,7 +255,13 @@
         // CHANGED: rosters live in Firestore now. Player names were removed from this file because the
         // page source is public. Manage players with the roster manager (Admin).
         const SEED_TEAMS = { varsity: [], jv: [] };
-        const STAT_FIELDS = ['fg2m','fg2a','fg3m','fg3a','ftm','fta','reb','ast','stl','blk','to','pf'];
+        const STAT_FIELDS = ['fg2m','fg2a','fg3m','fg3a','ftm','fta','oreb','dreb','ast','stl','blk','to','pf'];
+        // NEW: offensive / defensive rebounds. `reb` stays the TOTAL (so every season stat, goal and
+        // profile that reads reb keeps working); `oreb` and `dreb` split it. Games saved before the split
+        // only have reb — the box score shows those under the total only (see reboundSplit).
+        const orebOf = (s) => (s && s.oreb) || 0;
+        const drebOf = (s) => !s ? 0 : (s.dreb !== undefined ? s.dreb : Math.max(0, (s.reb || 0) - (s.oreb || 0)));
+        const isReboundKey = (k) => k === 'oreb' || k === 'dreb';
         const ZONES = ['top_3', 'wing_l_3', 'wing_r_3', 'corn_l_3', 'corn_r_3', 'mid_l_2', 'mid_r_2', 'paint'];
         const OPPONENT_ID = 'OPP';
         // ===== NEW: TEST MODE =====
@@ -335,6 +341,83 @@
             const out = Object.fromEntries(SHOT_ZONES.map(z => [z, { m: 0, a: 0 }]));
             shots.forEach(sh => { const z = out[shotZone(sh)]; z.a++; if (sh.made) z.m++; });
             return out;
+        }
+
+        // NEW: full box score for one game — used live (Box score button) and for every saved game.
+        // `game` = { stats: [{ id, name, ...stat fields }], opponentStats, plusMinus, periodPoints,
+        //            oppRoster, oppPlayerStats, teamScore, oppScore, opp, reboundSplit, quarter? }
+        function BoxScore({ game }) {
+            const g = game || {};
+            const pts = s => ((s.fg2m||0)*2) + ((s.fg3m||0)*3) + (s.ftm||0);
+            const fgm = s => (s.fg2m||0) + (s.fg3m||0), fga = s => (s.fg2a||0) + (s.fg3a||0);
+            const pm = g.plusMinus || {};
+            const split = !!g.reboundSplit;
+            const all = (g.stats || []).filter(s => s && s.name);
+            const played = s => fga(s) > 0 || (s.fta||0) > 0 || (s.reb||0) > 0 || (s.ast||0) > 0 || (s.stl||0) > 0 || (s.blk||0) > 0 || (s.to||0) > 0 || (s.pf||0) > 0 || (pm[s.name] !== undefined && pm[s.name] !== 0);
+            const byNum = (a, b) => (parseInt(jerseyNum(a), 10) || 0) - (parseInt(jerseyNum(b), 10) || 0);
+            const rows = all.filter(played).sort(byNum);
+            const dnp = all.filter(s => !played(s)).sort(byNum);
+            const sum = k => rows.reduce((a, s) => a + (typeof k === 'function' ? k(s) : (s[k]||0)), 0);
+            const T = { pts: sum(pts), fgm: sum(fgm), fga: sum(fga), fg3m: sum('fg3m'), fg3a: sum('fg3a'), ftm: sum('ftm'), fta: sum('fta'), oreb: sum(orebOf), dreb: sum(drebOf), reb: sum('reb'), ast: sum('ast'), stl: sum('stl'), blk: sum('blk'), to: sum('to'), pf: sum('pf') };
+            const o = g.opponentStats || {};
+            const O = { fgm: (o.fg2m||0) + (o.fg3m||0), fga: (o.fg2a||0) + (o.fg3a||0), fg3m: o.fg3m||0, fg3a: o.fg3a||0, ftm: o.ftm||0, fta: o.fta||0, oreb: o.oreb||0, reb: o.reb||0, to: o.to||0, pf: o.pf||0 };
+            O.dreb = o.dreb !== undefined ? o.dreb : Math.max(0, O.reb - O.oreb);
+            const ma = (m, a) => `${m}-${a}`;
+            const pp = g.periodPoints || {};
+            const qs = Object.keys({ ...(pp.us||{}), ...(pp.opp||{}) }).map(Number).filter(Boolean);
+            const lastQ = qs.length ? Math.max(4, ...qs, g.quarter || 0) : 0;
+            const th = "p-1.5 text-center font-black";
+            const td = "p-1.5 text-center";
+            const oppPlayers = (g.oppRoster || []).map(p => ({ ...p, ...((g.oppPlayerStats || {})[p.num] || {}) })).filter(p => (p.pts||0) > 0 || (p.pf||0) > 0).sort((a, b) => (b.pts||0) - (a.pts||0));
+            return (
+                <div className="space-y-4">
+                    {lastQ > 0 && (
+                        <table className="w-full text-sm text-center bg-black/40 border border-white/10 rounded-lg overflow-hidden"><thead><tr className="text-[10px] text-zinc-500 uppercase"><th className="p-1 text-left pl-3"></th>{Array.from({ length: lastQ }, (_, i) => <th key={i} className="p-1">{i < 4 ? `Q${i+1}` : (i === 4 ? 'OT' : `OT${i-3}`)}</th>)}<th className="p-1">Final</th></tr></thead><tbody>
+                            <tr><td className="p-1 pl-3 text-left text-[11px] font-black text-gold uppercase">Eagles</td>{Array.from({ length: lastQ }, (_, i) => <td key={i} className="p-1 font-bold">{(pp.us||{})[i+1] || 0}</td>)}<td className="p-1 font-black">{g.teamScore}</td></tr>
+                            <tr><td className="p-1 pl-3 text-left text-[11px] font-black text-red-400 uppercase">{g.opp || 'Them'}</td>{Array.from({ length: lastQ }, (_, i) => <td key={i} className="p-1 font-bold text-zinc-300">{(pp.opp||{})[i+1] || 0}</td>)}<td className="p-1 font-black">{g.oppScore}</td></tr>
+                        </tbody></table>
+                    )}
+                    <div className="overflow-x-auto">
+                        <table className="w-full text-xs whitespace-nowrap">
+                            <thead><tr className="text-zinc-500 border-b border-zinc-700 text-[10px] uppercase">
+                                <th className="p-1.5 text-left">#</th><th className="p-1.5 text-left">Player</th><th className={th + ' text-white'}>PTS</th><th className={th}>FG</th><th className={th}>3PT</th><th className={th}>FT</th><th className={th}>OREB</th><th className={th}>DREB</th><th className={th}>REB</th><th className={th}>AST</th><th className={th}>STL</th><th className={th}>BLK</th><th className={th}>TO</th><th className={th}>PF</th><th className={th}>+/-</th>
+                            </tr></thead>
+                            <tbody className="divide-y divide-zinc-800">
+                                {rows.map(s => { const n = pm[s.name] || 0; return (
+                                    <tr key={s.name}>
+                                        <td className="p-1.5 text-zinc-500">{jerseyNum(s)}</td><td className="p-1.5 font-bold">{s.name}</td>
+                                        <td className={td + ' font-black text-gold'}>{pts(s)}</td><td className={td}>{ma(fgm(s), fga(s))}</td><td className={td}>{ma(s.fg3m||0, s.fg3a||0)}</td><td className={td}>{ma(s.ftm||0, s.fta||0)}</td>
+                                        <td className={td}>{split ? orebOf(s) : '–'}</td><td className={td}>{split ? drebOf(s) : '–'}</td><td className={td + ' font-bold'}>{s.reb||0}</td>
+                                        <td className={td}>{s.ast||0}</td><td className={td}>{s.stl||0}</td><td className={td}>{s.blk||0}</td><td className={td}>{s.to||0}</td><td className={td + ((s.pf||0) >= 4 ? ' text-red-400 font-black' : '')}>{s.pf||0}</td>
+                                        <td className={td + ' font-bold ' + (n > 0 ? 'text-green-400' : n < 0 ? 'text-red-400' : 'text-zinc-400')}>{n > 0 ? '+' : ''}{n}</td>
+                                    </tr>
+                                ); })}
+                                {rows.length === 0 && <tr><td colSpan="15" className="p-3 text-center text-zinc-500 italic">No stats yet.</td></tr>}
+                                <tr className="border-t-2 border-zinc-600 font-black">
+                                    <td></td><td className="p-1.5 uppercase text-gold">Eagles</td><td className={td + ' text-gold'}>{T.pts}</td><td className={td}>{ma(T.fgm, T.fga)}</td><td className={td}>{ma(T.fg3m, T.fg3a)}</td><td className={td}>{ma(T.ftm, T.fta)}</td>
+                                    <td className={td}>{split ? T.oreb : '–'}</td><td className={td}>{split ? T.dreb : '–'}</td><td className={td}>{T.reb}</td><td className={td}>{T.ast}</td><td className={td}>{T.stl}</td><td className={td}>{T.blk}</td><td className={td}>{T.to}</td><td className={td}>{T.pf}</td><td></td>
+                                </tr>
+                                <tr className="text-zinc-400"><td></td><td className="p-1.5 text-[10px] uppercase">Shooting</td><td></td><td className={td}>{pctOrDash(T.fgm, T.fga)}</td><td className={td}>{pctOrDash(T.fg3m, T.fg3a)}</td><td className={td}>{pctOrDash(T.ftm, T.fta)}</td><td colSpan="9"></td></tr>
+                                <tr className="border-t-2 border-red-900 font-black text-red-300">
+                                    <td></td><td className="p-1.5 uppercase">{g.opp || 'Opponent'}</td><td className={td}>{g.oppScore}</td><td className={td}>{ma(O.fgm, O.fga)}</td><td className={td}>{ma(O.fg3m, O.fg3a)}</td><td className={td}>{ma(O.ftm, O.fta)}</td>
+                                    <td className={td}>{split ? O.oreb : '–'}</td><td className={td}>{split ? O.dreb : '–'}</td><td className={td}>{O.reb}</td><td className={td}>–</td><td className={td}>–</td><td className={td}>–</td><td className={td}>{O.to}</td><td className={td}>{O.pf}</td><td></td>
+                                </tr>
+                                <tr className="text-red-300/70"><td></td><td className="p-1.5 text-[10px] uppercase">Shooting</td><td></td><td className={td}>{pctOrDash(O.fgm, O.fga)}</td><td className={td}>{pctOrDash(O.fg3m, O.fg3a)}</td><td className={td}>{pctOrDash(O.ftm, O.fta)}</td><td colSpan="9"></td></tr>
+                            </tbody>
+                        </table>
+                    </div>
+                    {dnp.length > 0 && <div className="text-[11px] text-zinc-500">No stats: {dnp.map(s => s.name).join(', ')}</div>}
+                    {!split && <div className="text-[11px] text-zinc-500">This game was saved before offensive/defensive rebounds were tracked, so only totals are shown.</div>}
+                    {oppPlayers.length > 0 && (
+                        <div>
+                            <div className="text-[10px] font-black text-red-400 uppercase tracking-widest mb-1">Their players</div>
+                            <div className="grid grid-cols-2 md:grid-cols-3 gap-1">
+                                {oppPlayers.map(p => <div key={p.num} className="flex justify-between bg-black/40 rounded px-2 py-1 text-xs"><span className="font-bold">#{p.num}{p.name ? ' ' + p.name : ''}</span><span>{p.pts||0} pts · <span className={(p.pf||0) >= 4 ? 'text-red-400 font-black' : ''}>{p.pf||0} PF</span></span></div>)}
+                            </div>
+                        </div>
+                    )}
+                </div>
+            );
         }
 
         // NEW: merges opponent rosters by jersey number; a newly entered name wins over a blank or
@@ -642,7 +725,7 @@
             const defaultGameMeta = () => ({ date: localToday(), opp: '', oppScore: 0, venue: 'Home', quarter: 1 });
             // FIXED: includes reb and pf. The live game is saved with a merge, so any key missing here
             // survived a reset — their rebounds/fouls from the last game carried into the next one.
-            const defaultOpponentStats = () => ({ fg2m:0, fg2a:0, fg3m:0, fg3a:0, ftm:0, fta:0, to:0, reb:0, pf:0 });
+            const defaultOpponentStats = () => ({ fg2m:0, fg2a:0, fg3m:0, fg3a:0, ftm:0, fta:0, to:0, reb:0, oreb:0, dreb:0, pf:0 });
             const defaultTimeouts = () => ({ full: [true,true,true], thirty: [true,true] });
             const defaultPlayStats = () => ([
                 { id: 'trans', name: 'TRANSITION', att: 0, made: 0, pts: 0 },
@@ -799,6 +882,8 @@
             const [subTarget, setSubTarget] = React.useState(null); 
             const [editId, setEditId] = React.useState(null);
             const [showSnapshot, setShowSnapshot] = React.useState(false);
+            // NEW: full box score of the game in progress (Box score button next to Quick summary).
+            const [showBoxScore, setShowBoxScore] = React.useState(false);
             const [shotMode, setShotMode] = React.useState('make'); 
             const [viewGame, setViewGame] = React.useState(null);
 
@@ -1109,6 +1194,7 @@
                 if (selectedPlayer === OPPONENT_ID) {
                     const current = opponentStats[statKey] || 0;
                     let updates = { [statKey]: current + 1 };
+                    if (isReboundKey(statKey)) updates.reb = (opponentStats.reb || 0) + 1;
                     if (statKey === 'fg2m') updates['fg2a'] = (opponentStats.fg2a || 0) + 1;
                     if (statKey === 'fg3m') updates['fg3a'] = (opponentStats.fg3a || 0) + 1;
                     if (statKey === 'ftm') updates['fta'] = (opponentStats.fta || 0) + 1;
@@ -1128,6 +1214,7 @@
                 const pName = ROSTER.find(r => r.id === selectedPlayer).name;
                 const current = playerStats[pName]?.[statKey] || 0;
                 let updates = { [statKey]: current + 1 };
+                if (isReboundKey(statKey)) updates.reb = (playerStats[pName]?.reb || 0) + 1;
                 if (statKey === 'fg2m') updates['fg2a'] = (playerStats[pName]?.['fg2a'] || 0) + 1;
                 if (statKey === 'fg3m') updates['fg3a'] = (playerStats[pName]?.['fg3a'] || 0) + 1;
                 if (statKey === 'ftm') updates['fta'] = (playerStats[pName]?.['fta'] || 0) + 1;
@@ -1183,7 +1270,10 @@
                 setSelectedPlayer(pid);
                 setPendingShotStat({ statKey, pointVal: 0, forPid: pid });
             };
-            const logRebound = (pid) => logSupportStat(pid, 'reb');
+            // CHANGED: rebounds are logged as offensive or defensive. Whose shot it was decides:
+            // our miss + our board = OREB for us; our miss + their board = DREB for them;
+            // their miss + their board = OREB for them; their miss + our board = DREB for us.
+            const logRebound = (pid, kind = 'reb') => logSupportStat(pid, kind);
             const logAssist = (pid) => logSupportStat(pid, 'ast');
             // NEW: step 1 of the unified flow. Tap an action, then pick who did it.
             const startAction = (statKey, pointVal, label) => {
@@ -1202,9 +1292,10 @@
             // NEW: their missed free throw, then the same rebound question.
             const logOpponentFtMiss = () => { logOpponentAction('fta'); if (requireEditor()) setPendingFtRebound('opp'); };
             const finishFtRebound = (who) => {
+                const shooter = pendingFtRebound; // 'us' or 'opp' — whose free throw was missed
                 setPendingFtRebound(null);
-                if (who === 'opp') logOpponentAction('reb');
-                else if (who !== null && who !== undefined) logRebound(who);
+                if (who === 'opp') logOpponentAction(shooter === 'opp' ? 'oreb' : 'dreb');
+                else if (who !== null && who !== undefined) logRebound(who, shooter === 'us' ? 'oreb' : 'dreb');
             };
             // NEW: opponent buttons need no "who?" step. This also fixes a bug where a second opponent
             // free throw in a row showed "Select a Player" because the selection had been cleared.
@@ -1263,7 +1354,8 @@
                     setTimeouts(prev => ({ ...prev, [event.toType]: prev[event.toType].map((t, i) => i === event.toIndex ? true : t) }));
                 } else if (event.type === 'opp') {
                     setOpponentStats(prev => {
-                        let u = { [event.stat]: Math.max(0, prev[event.stat] - 1) };
+                        let u = { [event.stat]: Math.max(0, (prev[event.stat] || 0) - 1) };
+                        if (isReboundKey(event.stat)) u.reb = Math.max(0, (prev.reb || 0) - 1);
                         if (event.stat === 'fg2m') u['fg2a'] = Math.max(0, prev.fg2a - 1);
                         if (event.stat === 'fg3m') u['fg3a'] = Math.max(0, prev.fg3a - 1);
                         if (event.stat === 'ftm') u['fta'] = Math.max(0, prev.fta - 1);
@@ -1288,6 +1380,7 @@
                     setPlayerStats(prev => {
                         const pStats = prev[pName] || {};
                         let u = { [event.stat]: Math.max(0, (pStats[event.stat] || 0) - 1) };
+                        if (isReboundKey(event.stat)) u.reb = Math.max(0, (pStats.reb || 0) - 1);
                         if (event.stat === 'fg2m') u['fg2a'] = Math.max(0, (pStats.fg2a || 0) - 1);
                         if (event.stat === 'fg3m') u['fg3a'] = Math.max(0, (pStats.fg3a || 0) - 1);
                         if (event.stat === 'ftm') u['fta'] = Math.max(0, (pStats.fta || 0) - 1);
@@ -1488,7 +1581,7 @@
                 // otherwise compute it automatically from the final stat line.
                 const potg = potgOverride ? { name: potgOverride, auto: false } : { name: computeAutoPOTG(stats), auto: true };
                 // CHANGED: every saved game is now tagged with the active team and season.
-                const payload = { ...gameMeta, opp: canonicalOpp(gameMeta.opp), team: activeTeam, season: activeSeason, teamScore: tScore, stats, opponentStats, oppRoster, oppPlayerStats, periodPoints, playStats, plusMinus, shotLog, potg, result: tScore > gameMeta.oppScore ? 'W' : (tScore < gameMeta.oppScore ? 'L' : 'T'), updatedAt: firebase.firestore.FieldValue.serverTimestamp() };
+                const payload = { ...gameMeta, opp: canonicalOpp(gameMeta.opp), team: activeTeam, season: activeSeason, teamScore: tScore, stats, opponentStats, oppRoster, oppPlayerStats, periodPoints, reboundSplit: true, playStats, plusMinus, shotLog, potg, result: tScore > gameMeta.oppScore ? 'W' : (tScore < gameMeta.oppScore ? 'L' : 'T'), updatedAt: firebase.firestore.FieldValue.serverTimestamp() };
                 try { 
                     // NEW: don't wait on the network. The write lands on this device right away and syncs
                     // when the connection is back, so Save Game never hangs on bad gym wifi.
@@ -1590,7 +1683,7 @@
             };
 
             // --- DATA PROCESSORS ---
-            const updatePlayerStat = (player, field, value) => { const safeVal = Math.max(0, parseInt(value) || 0); const currentStats = playerStats[player] || {}; let updates = { [field]: safeVal }; if (field.endsWith('m')) { const attKey = field.replace('m', 'a'); if (safeVal > (currentStats[attKey] || 0)) updates[attKey] = safeVal; } else if (field.endsWith('a')) { const makeKey = field.replace('a', 'm'); if (safeVal < (currentStats[makeKey] || 0)) updates[makeKey] = safeVal; } setPlayerStats(prev => ({ ...prev, [player]: { ...prev[player], ...updates } })); };
+            const updatePlayerStat = (player, field, value) => { const safeVal = Math.max(0, parseInt(value) || 0); const currentStats = playerStats[player] || {}; let updates = { [field]: safeVal }; if (isReboundKey(field)) { const o = field === 'oreb' ? safeVal : orebOf(currentStats); const d = field === 'dreb' ? safeVal : drebOf(currentStats); updates = { oreb: o, dreb: d, reb: o + d }; } if (field.endsWith('m')) { const attKey = field.replace('m', 'a'); if (safeVal > (currentStats[attKey] || 0)) updates[attKey] = safeVal; } else if (field.endsWith('a')) { const makeKey = field.replace('a', 'm'); if (safeVal < (currentStats[makeKey] || 0)) updates[makeKey] = safeVal; } setPlayerStats(prev => ({ ...prev, [player]: { ...prev[player], ...updates } })); };
             const getSeasonStats = () => { const totals = {}; ACTIVE_ROSTER.forEach(p => totals[p.name] = { name: p.name, pos: p.pos, games: 0, pts:0, reb:0, ast:0, stl:0, blk:0, to:0, fg2m:0, fg2a:0, fg3m:0, fg3a:0, ftm:0, fta:0 }); visibleGames.forEach(g => g.stats.forEach(s => { if (!totals[s.name]) { const rp = ROSTER.find(r=>r.name===s.name); totals[s.name] = { name: s.name, pos: (rp&&rp.pos)||'', games: 0, pts:0, reb:0, ast:0, stl:0, blk:0, to:0, fg2m:0, fg2a:0, fg3m:0, fg3a:0, ftm:0, fta:0 }; } { const t = totals[s.name]; if (playedInGame(s)) t.games++; t.fg2m+=(s.fg2m||0); t.fg2a+=(s.fg2a||0); t.fg3m+=(s.fg3m||0); t.fg3a+=(s.fg3a||0); t.ftm+=(s.ftm||0); t.fta+=(s.fta||0); t.reb+=(s.reb||0); t.ast+=(s.ast||0); t.stl+=(s.stl||0); t.blk+=(s.blk||0); t.to+=(s.to||0); t.pts+=((s.fg2m||0)*2+(s.fg3m||0)*3+(s.ftm||0)); } })); return Object.values(totals).map(t => { const g = t.games || 1; const totalFGM = t.fg2m + t.fg3m; const totalFGA = t.fg2a + t.fg3a; const eFG = totalFGA > 0 ? ((totalFGM + (0.5 * t.fg3m)) / totalFGA) * 100 : 0; const tsDiv = 2 * (totalFGA + (0.44 * t.fta)); const TS = tsDiv > 0 ? (t.pts / tsDiv) * 100 : 0; return { ...t, ppg:(t.pts/g).toFixed(1), rpg:(t.reb/g).toFixed(1), apg:(t.ast/g).toFixed(1), spg:(t.stl/g).toFixed(1), bpg:(t.blk/g).toFixed(1), topg:(t.to/g).toFixed(1), fgPct:totalFGA>0?Math.round((totalFGM/totalFGA)*100):0, fg3Pct:t.fg3a>0?Math.round((t.fg3m/t.fg3a)*100):0, ftPct:t.fta>0?Math.round((t.ftm/t.fta)*100):0, eFG: Math.round(eFG), TS: Math.round(TS), to:t.to, ast:t.ast }; }).sort((a,b) => { const aVal = parseFloat(a[sortConfig.key])||0, bVal = parseFloat(b[sortConfig.key])||0; return sortConfig.direction === 'asc' ? aVal - bVal : bVal - aVal; }); };
             const getClipboardData = () => { const totalGames = visibleGames.length || 1; const totals = { pts:0, opp:0, reb:0, ast:0, to:0, stocks:0 }; const pMap = {}; ROSTER.forEach(p => pMap[p.name] = { name: p.name, gp:0, pts:0, reb:0, fg3m:0, fg3a:0, ftm:0, fta:0, highs:{pts:0,ast:0,reb:0,stl:0,blk:0} }); let seasonHighs = { pts:{val:0}, ast:{val:0}, reb:{val:0}, stl:{val:0}, blk:{val:0} }; visibleGames.forEach(g => { totals.pts += g.teamScore || 0; totals.opp += g.oppScore || 0; g.stats.forEach(s => { totals.reb += (s.reb||0); totals.ast += (s.ast||0); totals.to += (s.to||0); totals.stocks += ((s.stl||0) + (s.blk||0)); if(pMap[s.name]) { const p = pMap[s.name]; if (playedInGame(s)) p.gp++; const pts = ((s.fg2m||0)*2)+((s.fg3m||0)*3)+(s.ftm||0); p.pts += pts; p.reb += (s.reb||0); p.fg3m += (s.fg3m||0); p.fg3a += (s.fg3a||0); p.ftm += (s.ftm||0); p.fta += (s.fta||0); if(pts > seasonHighs.pts.val) seasonHighs.pts = {val:pts, player:s.name}; if((s.reb||0) > seasonHighs.reb.val) seasonHighs.reb = {val:s.reb, player:s.name}; if((s.ast||0) > seasonHighs.ast.val) seasonHighs.ast = {val:s.ast, player:s.name}; if((s.stl||0) > seasonHighs.stl.val) seasonHighs.stl = {val:s.stl, player:s.name}; if((s.blk||0) > seasonHighs.blk.val) seasonHighs.blk = {val:s.blk, player:s.name}; } }); }); const players = Object.values(pMap).filter(p => p.gp > 0); return { team: { ppg:(totals.pts/totalGames).toFixed(1), opp:(totals.opp/totalGames).toFixed(1), rpg:(totals.reb/totalGames).toFixed(1), apg:(totals.ast/totalGames).toFixed(1), topg:(totals.to/totalGames).toFixed(1), stocks:(totals.stocks/totalGames).toFixed(1), record:(() => { const r = visibleGames.map(gameResult); const t = r.filter(x=>x==='T').length; return `${r.filter(x=>x==='W').length}-${r.filter(x=>x==='L').length}${t ? '-' + t : ''}`; })() }, scorers: [...players].sort((a,b)=>(b.pts/b.gp)-(a.pts/a.gp)).slice(0,3), rebounders: [...players].sort((a,b)=>(b.reb/b.gp)-(a.reb/a.gp)).slice(0,3), snipers: [...players].filter(p=>p.fg3a>5).sort((a,b)=>(b.fg3m/b.fg3a)-(a.fg3m/a.fg3a)).slice(0,3), freeThrowers: [...players].filter(p=>p.fta>5).sort((a,b)=>(b.ftm/b.fta)-(a.ftm/a.fta)).slice(0,3), seasonHighs }; };
             const getPlayerData = (pName) => { const pGames = visibleGames.filter(g => playedInGame((g.stats || []).find(s => s.name === pName))); const totals = { gp: pGames.length, pts:0, reb:0, ast:0, stl:0, blk:0, to:0, fg2m:0, fg2a:0, fg3m:0, fg3a:0, ftm:0, fta:0 }; const highs = { pts:0, reb:0, ast:0, stl:0, blk:0 }; pGames.forEach(g => { const s = g.stats.find(stat => stat.name === pName); const pts = ((s.fg2m||0)*2)+((s.fg3m||0)*3)+(s.ftm||0); totals.pts+=pts; totals.reb+=(s.reb||0); totals.ast+=(s.ast||0); totals.stl+=(s.stl||0); totals.blk+=(s.blk||0); totals.to+=(s.to||0); totals.fg2m+=(s.fg2m||0); totals.fg2a+=(s.fg2a||0); totals.fg3m+=(s.fg3m||0); totals.fg3a+=(s.fg3a||0); totals.ftm+=(s.ftm||0); totals.fta+=(s.fta||0); if(pts>highs.pts) highs.pts=pts; if((s.reb||0)>highs.reb) highs.reb=s.reb; if((s.ast||0)>highs.ast) highs.ast=s.ast; if((s.stl||0)>highs.stl) highs.stl=s.stl; if((s.blk||0)>highs.blk) highs.blk=s.blk; }); const gp = totals.gp || 1; const totalFGM = totals.fg2m + totals.fg3m; const totalFGA = totals.fg2a + totals.fg3a; const eFG = totalFGA > 0 ? ((totalFGM + (0.5 * totals.fg3m)) / totalFGA) * 100 : 0; const tsDiv = 2 * (totalFGA + (0.44 * totals.fta)); const TS = tsDiv > 0 ? (totals.pts / tsDiv) * 100 : 0; return { totals, highs, games: pGames, avgs: { ppg:(totals.pts/gp).toFixed(1), rpg:(totals.reb/gp).toFixed(1), apg:(totals.ast/gp).toFixed(1), spg:(totals.stl/gp).toFixed(1), bpg:(totals.blk/gp).toFixed(1), topg:(totals.to/gp).toFixed(1) }, pcts: { fg:totalFGA>0?Math.round((totalFGM/totalFGA)*100):0, fg2:totals.fg2a>0?Math.round((totals.fg2m/totals.fg2a)*100):0, fg3:totals.fg3a>0?Math.round((totals.fg3m/totals.fg3a)*100):0, ft:totals.fta>0?Math.round((totals.ftm/totals.fta)*100):0, eFG: Math.round(eFG), TS: Math.round(TS) } }; };
@@ -2258,7 +2351,7 @@
                                             {[
                                                 ['Shots (both teams)', 'Tap the spot on the court. Then tap the shooter (or Opponent) and the check for made or the X for missed. It asks for the assist or rebound next.'],
                                                 ['Everything else for us', 'Tap the button (steal, block, turnover, foul, free throw), then the player. A missed free throw asks who got the rebound — tap No rebound if it was not the last shot.'],
-                                                ['Missed a rebound or assist?', 'Use the small + Rebound / + Assist buttons under the keypad.'],
+                                                ['Missed a rebound or assist?', 'Use the small + Off reb / + Def reb / + Assist buttons under the keypad. Everywhere else rebounds split on their own: a board on our own miss is offensive, on their miss it is defensive.'],
                                                 ['The other team', 'Red buttons. If their roster is entered, baskets and fouls ask which player (Skip is fine).'],
                                                 ['Made a mistake?', 'Tap the play in Recent plays and confirm to undo it.'],
                                                 ['Timeouts', 'Tap a gold dot to use one. If it was a mistake, undo it from Recent plays.'],
@@ -2354,6 +2447,7 @@
                                 <div className="hud-box"><div className="hud-label">Our FG%</div><div className={`hud-val ${insights.teamFGA===0?'text-zinc-500':(insights.fgPct>=45?'text-green-500':(insights.fgPct<30?'text-red-500':'text-white'))}`}>{insights.teamFGA===0?'—':`${insights.fgPct}%`}</div></div>
                                 <div className="hud-box"><div className="hud-label">Turnovers</div><div className={`hud-val ${insights.teamTO>=12?'text-red-500':'text-white'}`}>{insights.teamTO}</div></div>
                                 <button onClick={()=>setShowSnapshot(true)} className="bg-blue-600 text-white text-[10px] font-black uppercase p-2 rounded h-full"><Icon name="chart" className="mr-1.5" />Quick summary</button>
+                                <button onClick={()=>setShowBoxScore(true)} className="bg-zinc-100 text-black text-[10px] font-black uppercase p-2 rounded h-full"><Icon name="clipboard" className="mr-1.5" />Box score</button>
                                 <button onClick={()=>setShowHelp(true)} aria-label="How to keep stats" className="bg-zinc-800 border border-zinc-600 text-white font-black rounded h-full" style={{minWidth:'48px', fontSize:'22px'}}>?</button>
                             </div>
                             
@@ -2404,7 +2498,7 @@
 
                                 {/* Column 2: the court (shots for both teams) */}
                                 <div className="live-col col-court">
-                                    <ShotChartPanel firstShot={shotLog.length === 0} activePlayers={activePlayers} onCommit={logShot} onRebound={logRebound} onAssist={logAssist} onOpponentCommit={logOpponentShot} onOpponentRebound={() => logOpponentAction('reb')} />
+                                    <ShotChartPanel firstShot={shotLog.length === 0} activePlayers={activePlayers} onCommit={logShot} onRebound={(pid, kind) => logRebound(pid, kind)} onAssist={logAssist} onOpponentCommit={logOpponentShot} onOpponentRebound={(kind) => logOpponentAction(kind || 'reb')} />
                                 </div>
 
                                 {/* Column 3: everything else, ours on top, theirs in red */}
@@ -2416,7 +2510,8 @@
                                     <div className="keypad-row"><button onClick={() => startAction('to', 0, 'Turnover')} className="kb-stat-btn bg-neg" style={{minHeight:'48px'}}>TURNOVER</button><button onClick={() => startAction('pf', 0, 'Foul')} className="kb-stat-btn bg-neg" style={{minHeight:'48px'}}>FOUL</button></div>
                                     <div className="flex items-center gap-2 px-1">
                                         <span className="text-[10px] font-black uppercase text-zinc-500 whitespace-nowrap">Missed one?</span>
-                                        <button onClick={() => startAction('reb', 0, 'Rebound')} className="flex-1 py-1.5 rounded-lg bg-zinc-800 border border-zinc-700 text-zinc-200 text-[11px] font-black uppercase">+ Rebound</button>
+                                        <button onClick={() => startAction('oreb', 0, 'Offensive rebound')} className="flex-1 py-1.5 rounded-lg bg-zinc-800 border border-zinc-700 text-zinc-200 text-[11px] font-black uppercase">+ Off reb</button>
+                                        <button onClick={() => startAction('dreb', 0, 'Defensive rebound')} className="flex-1 py-1.5 rounded-lg bg-zinc-800 border border-zinc-700 text-zinc-200 text-[11px] font-black uppercase">+ Def reb</button>
                                         <button onClick={() => startAction('ast', 0, 'Assist')} className="flex-1 py-1.5 rounded-lg bg-zinc-800 border border-zinc-700 text-zinc-200 text-[11px] font-black uppercase">+ Assist</button>
                                     </div>
                                     <div className="opp-pad">
@@ -2447,7 +2542,7 @@
                             <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
                                 <div className="lg:col-span-12 bento-card">
                                     <h3 className="font-black text-gold uppercase mb-4">Stat Correction Table</h3>
-                                    <div className="overflow-x-auto"><table className="w-full text-xs"><thead><tr className="text-zinc-500 border-b border-zinc-800"><th className="p-2 text-left">PLAYER</th>{STAT_FIELDS.map(f=><th key={f} className="p-1 uppercase text-center">{f.replace('fg','').replace('m','')}</th>)}</tr></thead><tbody>{getStatsRoster().map(p=>{const s=playerStats[p.name]||{};return(<tr key={p.id} className="border-b border-white/5"><td className="p-2 font-bold whitespace-nowrap">{p.name}</td>{STAT_FIELDS.map(f=><td key={f} className="p-1"><div className="flex items-center gap-1"><button onClick={() => updatePlayerStat(p.name, f, (s[f]||0) - 1)} className="stepper-btn hover:bg-red-900/50 hover:text-red-200">-</button><input type="number" className="stat-input text-center bg-transparent border-0 p-0" value={s[f]||0} readOnly /><button onClick={() => updatePlayerStat(p.name, f, (s[f]||0) + 1)} className="stepper-btn hover:bg-green-900/50 hover:text-green-200">+</button></div></td>)}</tr>)})}</tbody></table></div>
+                                    <div className="overflow-x-auto"><table className="w-full text-xs"><thead><tr className="text-zinc-500 border-b border-zinc-800"><th className="p-2 text-left">PLAYER</th>{STAT_FIELDS.map(f=><th key={f} className="p-1 uppercase text-center">{f.replace('fg','').replace('m','')}</th>)}</tr></thead><tbody>{getStatsRoster().map(p=>{const s=playerStats[p.name]||{};return(<tr key={p.id} className="border-b border-white/5"><td className="p-2 font-bold whitespace-nowrap">{p.name}</td>{STAT_FIELDS.map(f=><td key={f} className="p-1"><div className="flex items-center gap-1"><button onClick={() => updatePlayerStat(p.name, f, (f==='dreb'?drebOf(s):(s[f]||0)) - 1)} className="stepper-btn hover:bg-red-900/50 hover:text-red-200">-</button><input type="number" className="stat-input text-center bg-transparent border-0 p-0" value={f==='dreb'?drebOf(s):(s[f]||0)} readOnly /><button onClick={() => updatePlayerStat(p.name, f, (f==='dreb'?drebOf(s):(s[f]||0)) + 1)} className="stepper-btn hover:bg-green-900/50 hover:text-green-200">+</button></div></td>)}</tr>)})}</tbody></table></div>
                                 </div>
                             </div>
                             {/* NEW: opponent players (points & fouls), only when their roster was entered. */}
@@ -2970,7 +3065,7 @@
                                                 </div>
                                             </div>
                                             <div className="flex gap-2 w-full md:w-auto">
-                                                <button onClick={() => setViewGame(g)} className="flex-1 md:flex-none py-2 px-4 bg-zinc-800 rounded hover:bg-white hover:text-black font-bold text-xs uppercase transition"><Icon name="eye" className="mr-1.5" />View</button>
+                                                <button onClick={() => setViewGame(g)} className="flex-1 md:flex-none py-2 px-4 bg-zinc-800 rounded hover:bg-white hover:text-black font-bold text-xs uppercase transition"><Icon name="eye" className="mr-1.5" />Box score</button>
                                                 {!statKeeperMode && (<button onClick={()=>{if(!requireEditor())return;editingHistoryRef.current=true;setEditId(g.id);setGameMeta({date:g.date,opp:g.opp,oppScore:g.oppScore,venue:g.venue});setPlayStats(g.playStats||[]);setOpponentStats({...defaultOpponentStats(), ...(g.opponentStats||{})});setOppRoster(g.oppRoster||[]);setOppPlayerStats(g.oppPlayerStats||{});setPeriodPoints(g.periodPoints||defaultPeriodPoints());const sm={};g.stats.forEach(s=>sm[s.name]=s);setPlayerStats(sm);setView('new');}} className="flex-1 md:flex-none py-2 px-4 bg-blue-900/50 text-blue-200 rounded hover:bg-blue-600 hover:text-white font-bold text-xs uppercase transition"><Icon name="pencil" className="mr-1.5" />Edit</button>)}
                                                 {!statKeeperMode && (<button onClick={() => deleteGame(g.id)} className="flex-1 md:flex-none py-2 px-4 bg-red-900/30 text-red-400 rounded hover:bg-red-600 hover:text-white font-bold text-xs uppercase transition"><Icon name="trash" className="mr-1.5" /></button>)}
                                             </div>
@@ -3097,7 +3192,7 @@ service cloud.firestore {
                     {/* MODAL: VIEW GAME DETAILS */}
                     {viewGame && (
                         <div className="modal-overlay" onClick={() => setViewGame(null)}>
-                            <div className="modal-content max-w-2xl" onClick={e => e.stopPropagation()}>
+                            <div className="modal-content" style={{maxWidth: '960px'}} onClick={e => e.stopPropagation()}>
                                 <div className="flex justify-between items-start mb-6">
                                     <div>
                                         <div className="text-xs font-bold text-zinc-500 uppercase">{viewGame.date} • {viewGame.venue}</div>
@@ -3106,13 +3201,9 @@ service cloud.firestore {
                                     <button onClick={() => setViewGame(null)} className="bg-zinc-800 w-8 h-8 rounded-full font-bold"><Icon name="close" /></button>
                                 </div>
 
-                                <div className="grid grid-cols-4 gap-2 mb-6">
-                                     {/* Mini summary stats for the viewed game */}
-                                     <div className="bg-zinc-900 p-2 rounded text-center"><div className="text-[10px] text-zinc-500 uppercase">FG%</div><div className="font-bold text-xl">{(() => { const m = (viewGame.stats||[]).reduce((a,s)=>a+((s.fg2m||0)+(s.fg3m||0)),0); const att = (viewGame.stats||[]).reduce((a,s)=>a+((s.fg2a||0)+(s.fg3a||0)),0); return att>0?Math.round((m/att)*100):0; })()}%</div></div>
-                                     <div className="bg-zinc-900 p-2 rounded text-center"><div className="text-[10px] text-zinc-500 uppercase">3PT%</div><div className="font-bold text-xl">{(() => { const m = (viewGame.stats||[]).reduce((a,s)=>a+(s.fg3m||0),0); const att = (viewGame.stats||[]).reduce((a,s)=>a+(s.fg3a||0),0); return att>0?Math.round((m/att)*100):0; })()}%</div></div>
-                                     <div className="bg-zinc-900 p-2 rounded text-center"><div className="text-[10px] text-zinc-500 uppercase">FT%</div><div className="font-bold text-xl">{(() => { const m = (viewGame.stats||[]).reduce((a,s)=>a+(s.ftm||0),0); const att = (viewGame.stats||[]).reduce((a,s)=>a+(s.fta||0),0); return att>0?Math.round((m/att)*100):0; })()}%</div></div>
-                                     <div className="bg-zinc-900 p-2 rounded text-center"><div className="text-[10px] text-zinc-500 uppercase">TO</div><div className="font-bold text-xl">{(viewGame.stats||[]).reduce((a,s)=>a+(s.to||0),0)}</div></div>
-                                </div>
+                                {/* CHANGED: the full box score is now the first thing on a saved game (it used to be a
+                                    partial table at the very bottom, under the recap). */}
+                                <div className="mb-6"><BoxScore game={viewGame} /></div>
 
                                 {/* NEW: Player of the Game — shows the saved pick, overridable by an editor. */}
                                 <div className="bg-black/40 border border-white/10 rounded-lg p-3 mb-4 flex flex-col md:flex-row items-center gap-3">
@@ -3139,30 +3230,23 @@ service cloud.firestore {
                                     </div>
                                 </div>
 
-                                <div className="overflow-x-auto">
-                                    <table className="w-full text-xs text-left">
-                                        <thead className="text-zinc-500 border-b border-zinc-800">
-                                            <tr><th className="p-2">PLAYER</th><th className="p-2 text-center text-white">PTS</th><th className="p-2 text-center">FG</th><th className="p-2 text-center">3PT</th><th className="p-2 text-center">FT</th><th className="p-2 text-center">REB</th><th className="p-2 text-center">AST</th></tr>
-                                        </thead>
-                                        <tbody className="divide-y divide-zinc-800">
-                                            {viewGame.stats.map((s, i) => (
-                                                <tr key={i} className="hover:bg-white/5">
-                                                    <td className="p-2 font-bold">{s.name}</td>
-                                                    <td className="p-2 text-center font-bold text-gold">{((s.fg2m||0)*2)+((s.fg3m||0)*3)+(s.ftm||0)}</td>
-                                                    <td className="p-2 text-center text-zinc-400">{(s.fg2m||0)+(s.fg3m||0)}/{(s.fg2a||0)+(s.fg3a||0)}</td>
-                                                    <td className="p-2 text-center text-zinc-400">{s.fg3m||0}/{s.fg3a||0}</td>
-                                                    <td className="p-2 text-center text-zinc-400">{s.ftm||0}/{s.fta||0}</td>
-                                                    <td className="p-2 text-center">{s.reb||0}</td>
-                                                    <td className="p-2 text-center">{s.ast||0}</td>
-                                                </tr>
-                                            ))}
-                                        </tbody>
-                                    </table>
-                                </div>
                             </div>
                         </div>
                     )}
                     
+                    {/* NEW: live box score — everyone's line so far, team totals, the opponent and score by quarter. */}
+                    {showBoxScore && (
+                        <div className="modal-overlay" onClick={() => setShowBoxScore(false)}>
+                            <div className="modal-content" style={{maxWidth: '960px'}} onClick={e => e.stopPropagation()}>
+                                <div className="flex justify-between items-center mb-4">
+                                    <div><h3 className="text-2xl font-black uppercase text-gold">Box score</h3><div className="text-xs text-zinc-500 font-bold uppercase">{getTeamScore()}-{gameMeta.oppScore}{(gameMeta.opp||'').trim() ? ` vs ${gameMeta.opp}` : ''} · {periodLabel(gameMeta.quarter)} · live</div></div>
+                                    <button onClick={() => setShowBoxScore(false)} className="text-2xl"><Icon name="close" /></button>
+                                </div>
+                                <BoxScore game={{ stats: getStatsRoster().map(p => ({ ...p, ...(playerStats[p.name] || {}) })), opponentStats, plusMinus, periodPoints, oppRoster, oppPlayerStats, teamScore: getTeamScore(), oppScore: gameMeta.oppScore, opp: gameMeta.opp, reboundSplit: true, quarter: gameMeta.quarter }} />
+                            </div>
+                        </div>
+                    )}
+
                     {/* MODAL: SNAPSHOT */}
                     {showSnapshot && (
                         <div className="modal-overlay" onClick={() => setShowSnapshot(false)}>
@@ -3224,7 +3308,7 @@ service cloud.firestore {
                                 <div className="snap-grid">
                                     <div className="snap-stat-box"><div className="snap-stat-label">SHOOTING</div><div className={`snap-stat-val ${insights.teamFGA===0?'text-white':(insights.fgPct>=45?'text-green-500':(insights.fgPct<35?'text-red-500':'text-white'))}`}>{insights.teamFGM}/{insights.teamFGA}</div><div className="snap-stat-sub">{pctOrDash(insights.teamFGM, insights.teamFGA)}</div></div>
                                     <div className="snap-stat-box"><div className="snap-stat-label">FREE THROWS</div><div className="snap-stat-val">{insights.teamFTM}/{insights.teamFTA}</div><div className="snap-stat-sub">{pctOrDash(insights.teamFTM, insights.teamFTA)}</div></div>
-                                    <div className="snap-stat-box"><div className="snap-stat-label">REBOUNDS (US-THEM)</div><div className={`snap-stat-val ${insights.teamReb - insights.oppReb >= 3 ? 'text-green-500' : (insights.oppReb - insights.teamReb >= 3 ? 'text-red-500' : 'text-white')}`}>{insights.teamReb}-{insights.oppReb}</div><div className="snap-stat-sub">{insights.teamReb === insights.oppReb ? 'even' : `${insights.teamReb > insights.oppReb ? '+' : ''}${insights.teamReb - insights.oppReb}`}</div></div>
+                                    <div className="snap-stat-box"><div className="snap-stat-label">REBOUNDS (US-THEM)</div><div className={`snap-stat-val ${insights.teamReb - insights.oppReb >= 3 ? 'text-green-500' : (insights.oppReb - insights.teamReb >= 3 ? 'text-red-500' : 'text-white')}`}>{insights.teamReb}-{insights.oppReb}</div><div className="snap-stat-sub">{insights.teamReb === insights.oppReb ? 'even' : `${insights.teamReb > insights.oppReb ? '+' : ''}${insights.teamReb - insights.oppReb}`} · off. boards {Object.values(playerStats).reduce((a, st) => a + orebOf(st), 0)}-{opponentStats.oreb || 0}</div></div>
                                     <div className="snap-stat-box"><div className="snap-stat-label">TURNOVERS</div><div className={`snap-stat-val ${insights.teamTO>=12?'text-red-500':'text-white'}`}>{insights.teamTO}</div></div>
                                 </div>
 
@@ -3407,10 +3491,12 @@ service cloud.firestore {
                 onCommit(p.id, pending.isThree, made, pending.x, pending.y);
                 if (made) { setScorerId(p.id); setStep('assist'); } else setStep('rebound');
             };
-            const finishRebound = (pid) => { if (pid) onRebound(pid); startOver(); };
+            // CHANGED: our board after OUR miss is offensive; after THEIR miss it's defensive.
+            const finishRebound = (pid) => { if (pid) onRebound(pid, step === 'oppRebound' ? 'dreb' : 'oreb'); startOver(); };
             const finishAssist = (pid) => { if (pid) onAssist(pid); startOver(); };
             // NEW: "They got it" now records an opponent rebound (same one tap as Skip used to be).
-            const theirRebound = () => { if (onOpponentRebound) onOpponentRebound(); startOver(); };
+            // Their board after OUR miss is defensive for them; after THEIR miss it's offensive.
+            const theirRebound = () => { if (onOpponentRebound) onOpponentRebound(step === 'oppRebound' ? 'oreb' : 'dreb'); startOver(); };
             // NEW: opponent shot from the same court. A make ends the flow; a miss asks if we got the rebound.
             const commitOpponent = (made) => {
                 onOpponentCommit(pending.isThree, made, pending.x, pending.y);
