@@ -262,6 +262,9 @@
         const orebOf = (s) => (s && s.oreb) || 0;
         const drebOf = (s) => !s ? 0 : (s.dreb !== undefined ? s.dreb : Math.max(0, (s.reb || 0) - (s.oreb || 0)));
         const isReboundKey = (k) => k === 'oreb' || k === 'dreb';
+        // FIXED: a game only counts as split if every player with rebounds actually has the OREB/DREB
+        // split. Re-saving an older game used to mark it split and show 0 OREB / 0 DREB for everyone.
+        const hasReboundSplit = (stats) => (stats || []).every(s => !(s && (s.reb || 0) > 0) || s.oreb !== undefined || s.dreb !== undefined);
         const ZONES = ['top_3', 'wing_l_3', 'wing_r_3', 'corn_l_3', 'corn_r_3', 'mid_l_2', 'mid_r_2', 'paint'];
         const OPPONENT_ID = 'OPP';
         // ===== NEW: TEST MODE =====
@@ -351,7 +354,7 @@
             const pts = s => ((s.fg2m||0)*2) + ((s.fg3m||0)*3) + (s.ftm||0);
             const fgm = s => (s.fg2m||0) + (s.fg3m||0), fga = s => (s.fg2a||0) + (s.fg3a||0);
             const pm = g.plusMinus || {};
-            const split = !!g.reboundSplit;
+            const split = !!g.reboundSplit && hasReboundSplit(g.stats);
             const all = (g.stats || []).filter(s => s && s.name);
             const played = s => fga(s) > 0 || (s.fta||0) > 0 || (s.reb||0) > 0 || (s.ast||0) > 0 || (s.stl||0) > 0 || (s.blk||0) > 0 || (s.to||0) > 0 || (s.pf||0) > 0 || (pm[s.name] !== undefined && pm[s.name] !== 0);
             const byNum = (a, b) => (parseInt(jerseyNum(a), 10) || 0) - (parseInt(jerseyNum(b), 10) || 0);
@@ -1581,7 +1584,7 @@
                 // otherwise compute it automatically from the final stat line.
                 const potg = potgOverride ? { name: potgOverride, auto: false } : { name: computeAutoPOTG(stats), auto: true };
                 // CHANGED: every saved game is now tagged with the active team and season.
-                const payload = { ...gameMeta, opp: canonicalOpp(gameMeta.opp), team: activeTeam, season: activeSeason, teamScore: tScore, stats, opponentStats, oppRoster, oppPlayerStats, periodPoints, reboundSplit: true, playStats, plusMinus, shotLog, potg, result: tScore > gameMeta.oppScore ? 'W' : (tScore < gameMeta.oppScore ? 'L' : 'T'), updatedAt: firebase.firestore.FieldValue.serverTimestamp() };
+                const payload = { ...gameMeta, opp: canonicalOpp(gameMeta.opp), team: activeTeam, season: activeSeason, teamScore: tScore, stats, opponentStats, oppRoster, oppPlayerStats, periodPoints, reboundSplit: hasReboundSplit(stats), playStats, plusMinus, shotLog, potg, result: tScore > gameMeta.oppScore ? 'W' : (tScore < gameMeta.oppScore ? 'L' : 'T'), updatedAt: firebase.firestore.FieldValue.serverTimestamp() };
                 try { 
                     // NEW: don't wait on the network. The write lands on this device right away and syncs
                     // when the connection is back, so Save Game never hangs on bad gym wifi.
@@ -3066,7 +3069,7 @@
                                             </div>
                                             <div className="flex gap-2 w-full md:w-auto">
                                                 <button onClick={() => setViewGame(g)} className="flex-1 md:flex-none py-2 px-4 bg-zinc-800 rounded hover:bg-white hover:text-black font-bold text-xs uppercase transition"><Icon name="eye" className="mr-1.5" />Box score</button>
-                                                {!statKeeperMode && (<button onClick={()=>{if(!requireEditor())return;editingHistoryRef.current=true;setEditId(g.id);setGameMeta({date:g.date,opp:g.opp,oppScore:g.oppScore,venue:g.venue});setPlayStats(g.playStats||[]);setOpponentStats({...defaultOpponentStats(), ...(g.opponentStats||{})});setOppRoster(g.oppRoster||[]);setOppPlayerStats(g.oppPlayerStats||{});setPeriodPoints(g.periodPoints||defaultPeriodPoints());const sm={};g.stats.forEach(s=>sm[s.name]=s);setPlayerStats(sm);setView('new');}} className="flex-1 md:flex-none py-2 px-4 bg-blue-900/50 text-blue-200 rounded hover:bg-blue-600 hover:text-white font-bold text-xs uppercase transition"><Icon name="pencil" className="mr-1.5" />Edit</button>)}
+                                                {!statKeeperMode && (<button onClick={()=>{if(!requireEditor())return;editingHistoryRef.current=true;setEditId(g.id);setGameMeta({date:g.date,opp:g.opp,oppScore:g.oppScore,venue:g.venue});setPlayStats(g.playStats||[]);setOpponentStats({...defaultOpponentStats(), ...(g.opponentStats||{})});setOppRoster(g.oppRoster||[]);setOppPlayerStats(g.oppPlayerStats||{});setPeriodPoints(g.periodPoints||defaultPeriodPoints());/* FIXED: re-saving an edited game used to wipe its +/-, shot chart and coach's Player of the Game pick, because they were never loaded into the editor. */setPlusMinus(g.plusMinus||{});setShotLog(g.shotLog||[]);setPotgOverride(g.potg&&!g.potg.auto?g.potg.name:null);const sm={};g.stats.forEach(s=>sm[s.name]=s);setPlayerStats(sm);setView('new');}} className="flex-1 md:flex-none py-2 px-4 bg-blue-900/50 text-blue-200 rounded hover:bg-blue-600 hover:text-white font-bold text-xs uppercase transition"><Icon name="pencil" className="mr-1.5" />Edit</button>)}
                                                 {!statKeeperMode && (<button onClick={() => deleteGame(g.id)} className="flex-1 md:flex-none py-2 px-4 bg-red-900/30 text-red-400 rounded hover:bg-red-600 hover:text-white font-bold text-xs uppercase transition"><Icon name="trash" className="mr-1.5" /></button>)}
                                             </div>
                                         </div>
