@@ -423,6 +423,51 @@
             );
         }
 
+        // NEW: readable play-by-play for a saved game, grouped by quarter, with the running score.
+        const PLAY_LABELS = { fg2m: '2-pointer — made', fg2a: '2-pointer — missed', fg3m: '3-pointer — made', fg3a: '3-pointer — missed', ftm: 'Free throw — made', fta: 'Free throw — missed', oreb: 'Offensive rebound', dreb: 'Defensive rebound', reb: 'Rebound', ast: 'Assist', stl: 'Steal', blk: 'Block', to: 'Turnover', pf: 'Foul' };
+        function PlayByPlay({ game }) {
+            const plays = [...((game && game.playByPlay) || [])].sort((a, b) => (a.t || 0) - (b.t || 0));
+            if (!plays.length) return null;
+            const tags = {}; plays.filter(p => p.kind === 'tag').forEach(p => { tags[p.ref] = p.oppNum; });
+            const oppName = (game.opp || 'Opponent');
+            const names = (game.stats || []).map(s => s.name);
+            const nm = (n) => n ? displayName(n, names) : '';
+            const shown = plays.filter(p => p.kind !== 'tag');
+            const qLabel = (q) => q <= 4 ? `Q${q}` : (q === 5 ? 'OT' : `OT${q - 4}`);
+            const text = (p) => {
+                if (p.kind === 'stat') return p.team === 'opp'
+                    ? <span className="text-red-300">{oppName}{tags[p.id] ? ` #${tags[p.id]}` : ''} — {PLAY_LABELS[p.stat] || p.stat}</span>
+                    : <span><b>{nm(p.player)}</b>{p.num !== undefined ? ` #${p.num}` : ''} — {PLAY_LABELS[p.stat] || p.stat}</span>;
+                if (p.kind === 'sub') return <span className="text-zinc-400">Sub: {nm(p.in)} in for {nm(p.out)}</span>;
+                if (p.kind === 'timeout') return <span className="text-zinc-400">Eagles timeout ({p.length})</span>;
+                if (p.kind === 'correction') return <span className="text-zinc-500 italic">Box score fix: {nm(p.player)} {String(p.field).toUpperCase()} {p.from} → {p.to}</span>;
+                return null;
+            };
+            let curQ = null;
+            return (
+                <details className="bg-black/40 border border-white/10 rounded-lg p-3">
+                    <summary className="text-xs font-black text-zinc-300 uppercase cursor-pointer">Play-by-play ({shown.filter(p => p.kind === 'stat').length} plays)</summary>
+                    <div className="mt-2 max-h-96 overflow-y-auto text-xs divide-y divide-zinc-800/60">
+                        {shown.map(p => {
+                            const header = p.kind === 'period' || (curQ === null && p.q) ? (p.kind === 'period' ? p.q : p.q) : null;
+                            const showHeader = header !== null && header !== curQ;
+                            if (showHeader) curQ = header;
+                            if (p.kind === 'period') return showHeader ? <div key={p.id} className="pt-3 pb-1 text-[10px] font-black uppercase text-gold">{qLabel(p.q)}</div> : null;
+                            return (
+                                <React.Fragment key={p.id}>
+                                    {showHeader && <div className="pt-1 pb-1 text-[10px] font-black uppercase text-gold">{qLabel(header)}</div>}
+                                    <div className="flex justify-between gap-3 py-1">
+                                        <div>{text(p)}</div>
+                                        {p.kind === 'stat' && (p.pts || 0) > 0 && Array.isArray(p.score) && <div className="font-black whitespace-nowrap">{p.score[0]}-{p.score[1]}</div>}
+                                    </div>
+                                </React.Fragment>
+                            );
+                        })}
+                    </div>
+                </details>
+            );
+        }
+
         // NEW: merges opponent rosters by jersey number; a newly entered name wins over a blank or
         // older one. Sorted by number so the "who?" picker is easy to scan.
         function mergeOppRosters(base, add) {
@@ -815,6 +860,28 @@
             const setOppRoster = guardedUpdate(setOppRosterRaw, 'oppRoster');
             const setOppPlayerStats = guardedUpdate(setOppPlayerStatsRaw, 'oppPlayerStats');
             const setPeriodPoints = guardedUpdate(setPeriodPointsRaw, 'periodPoints');
+            // NEW: the full play-by-play, saved with every game. Unlike the Recent plays list (last 30,
+            // for undo), this keeps EVERY play: who, what, when (quarter + clock time), the five on the
+            // floor, shot location, subs, timeouts, quarter changes and box-score corrections — so any
+            // stat we think of later can be worked out for past games too.
+            // Plays are added with arrayUnion / removed with arrayRemove, so each tap sends one play
+            // instead of re-sending the whole list over gym wifi.
+            const [playByPlay, setPlayByPlayRaw] = useStickyState([], liveKey('eagles_pbp'));
+            const cleanPlay = (o) => JSON.parse(JSON.stringify(o)); // Firestore rejects undefined values
+            const addPlay = (entry) => {
+                if (!isEditor) return;
+                const e = cleanPlay({ t: Date.now(), q: gameMeta.quarter, ...entry });
+                setPlayByPlayRaw(prev => [...(prev || []), e]);
+                if (db) pushLive({ playByPlay: firebase.firestore.FieldValue.arrayUnion(e) });
+            };
+            const removePlays = (match) => {
+                const gone = (playByPlay || []).filter(match);
+                if (!gone.length) return;
+                setPlayByPlayRaw(prev => (prev || []).filter(e => !match(e)));
+                if (db) pushLive({ playByPlay: firebase.firestore.FieldValue.arrayRemove(...gone) });
+            };
+            const replacePlays = (list) => { setPlayByPlayRaw(list); pushLive({ playByPlay: list }); };
+            const onCourtNames = () => activeLineup.map(pid => (ROSTER.find(r => r.id === pid) || {}).name).filter(Boolean);
             const addPeriodPoints = (side, q, pts) => setPeriodPoints(prev => {
                 const cur = prev || defaultPeriodPoints();
                 const sideMap = { ...(cur[side] || {}) };
@@ -840,6 +907,7 @@
                 setOppRosterRaw(data.oppRoster || []);
                 setOppPlayerStatsRaw(data.oppPlayerStats || {});
                 setPeriodPointsRaw(data.periodPoints || defaultPeriodPoints());
+                setPlayByPlayRaw(data.playByPlay || []);
                 setPotgOverrideRaw(data.potgOverride || null);
             };
 
@@ -1027,7 +1095,9 @@
                 if (!requireEditor()) return;
                 setTimeouts(prev => ({ ...prev, [type]: prev[type].map((t, i) => i === index ? false : t) }));
                 const desc = type === 'full' ? 'Timeout (60 sec)' : 'Timeout (30 sec)';
-                setEventLog(prev => [{ id: Date.now(), type: 'timeout', toType: type, toIndex: index, name: 'Eagles', desc }, ...prev].slice(0, 30));
+                const toId = Date.now();
+                setEventLog(prev => [{ id: toId, type: 'timeout', toType: type, toIndex: index, name: 'Eagles', desc }, ...prev].slice(0, 30));
+                addPlay({ id: toId, kind: 'timeout', length: type === 'full' ? 60 : 30 });
                 showToast(`Eagles: ${desc}`);
             };
 
@@ -1045,6 +1115,7 @@
                     : `Start ${periodLabel(q)}? This will reset Team Fouls.`;
                 if((await uiConfirm(msg, { confirmLabel: `Start ${periodLabel(q)}` }))) {
                     setGameMeta(prev => ({ ...prev, quarter: q }));
+                    addPlay({ id: Date.now(), kind: 'period', q, from: prevQ, score: [getTeamScore(), gameMeta.oppScore || 0] });
                     if (intoOT) {
                         const added = q - Math.max(prevQ, 4);
                         if (added > 0) setTimeouts(prev => ({ ...prev, full: [...prev.full, ...Array(added).fill(true)] }));
@@ -1175,7 +1246,7 @@
                 });
             };
 
-            const handleStatClick = (statKey, pointVal = 0) => {
+            const handleStatClick = (statKey, pointVal = 0, shot = null) => {
                 if (selectedPlayer === null) return showToast("Select a player or Opponent first", "error");
 
                 const eventId = Date.now();
@@ -1192,6 +1263,8 @@
                 // NEW: remember who was on the floor when points were scored, so undo can take the
                 // plus/minus back off exactly those players (subs may have happened since).
                 if (pointVal > 0) logItem.onCourt = activeLineup.map(pid => (ROSTER.find(r => r.id === pid) || {}).name).filter(Boolean);
+                if (shot && shot.id) logItem.shotId = shot.id;
+                const shotInfo = shot ? { x: Math.round(shot.x), y: Math.round(shot.y), isThree: !!shot.isThree } : undefined;
 
                 // OPPONENT LOGIC
                 if (selectedPlayer === OPPONENT_ID) {
@@ -1205,6 +1278,7 @@
                     if (statKey === 'pf') setOppQuarterFouls(prev => prev + 1);
                     if (pointVal > 0) { setGameMeta(prev => ({ ...prev, oppScore: prev.oppScore + pointVal })); applyLineupSwing(-pointVal); addPeriodPoints('opp', gameMeta.quarter, pointVal); }
                     logItem.type = 'opp'; logItem.name = 'Opponent'; logItem.desc = `${label} ${pointVal>0?`(+${pointVal})`:''}`;
+                    addPlay({ id: eventId, kind: 'stat', team: 'opp', stat: statKey, pts: pointVal, onCourt: onCourtNames(), shot: shotInfo, score: [getTeamScore(), (gameMeta.oppScore || 0) + pointVal] });
                     setEventLog(prev => [logItem, ...prev].slice(0, 30)); 
                     showToast(`Opponent: ${label}`);
                     // NEW: if their roster is entered, ask which player scored / fouled (skippable).
@@ -1232,6 +1306,8 @@
 
                 setPlayerStats(prev => ({ ...prev, [pName]: { ...prev[pName], ...updates } }));
                 logItem.name = sn(pName); logItem.desc = label;
+                const pRow = ROSTER.find(r => r.id === selectedPlayer);
+                addPlay({ id: eventId, kind: 'stat', team: 'us', stat: statKey, pts: pointVal, player: pName, num: pRow ? jerseyNum(pRow) : undefined, onCourt: onCourtNames(), shot: shotInfo, score: [getTeamScore() + pointVal, gameMeta.oppScore || 0] });
                 setEventLog(prev => [logItem, ...prev].slice(0, 30));
                 showToast(`${logItem.name}: ${label} ${pointVal>0?`(+${pointVal})`:''}`);
                 setSelectedPlayer(null); 
@@ -1246,24 +1322,26 @@
             const [pendingShotStat, setPendingShotStat] = React.useState(null);
             React.useEffect(() => {
                 if (pendingShotStat && selectedPlayer === pendingShotStat.forPid) {
-                    handleStatClick(pendingShotStat.statKey, pendingShotStat.pointVal);
+                    handleStatClick(pendingShotStat.statKey, pendingShotStat.pointVal, pendingShotStat.shot);
                     setPendingShotStat(null);
                 }
             }, [selectedPlayer, pendingShotStat]);
             const logShot = (pid, isThree, made, x, y) => {
                 if (!requireEditor()) return;
-                setShotLog(prev => [...prev, { id: Date.now(), team: 'us', pid, x, y, isThree, made, v: 2 }]);
+                const shotId = Date.now();
+                setShotLog(prev => [...prev, { id: shotId, team: 'us', pid, x, y, isThree, made, v: 2 }]);
                 setSelectedPlayer(pid);
-                setPendingShotStat({ statKey: made ? (isThree?'fg3m':'fg2m') : (isThree?'fg3a':'fg2a'), pointVal: made ? (isThree?3:2) : 0, forPid: pid });
+                setPendingShotStat({ statKey: made ? (isThree?'fg3m':'fg2m') : (isThree?'fg3a':'fg2a'), pointVal: made ? (isThree?3:2) : 0, forPid: pid, shot: { id: shotId, x, y, isThree } });
             };
             // NEW: same idea as logShot, but for the opponent — no player picker (you said you don't
             // need per-player tracking for them), just location + made/missed, so you can still see
             // *where* they're getting shots up without adding a step to enter it.
             const logOpponentShot = (isThree, made, x, y) => {
                 if (!requireEditor()) return;
-                setShotLog(prev => [...prev, { id: Date.now(), team: 'opp', x, y, isThree, made, v: 2 }]);
+                const shotId = Date.now();
+                setShotLog(prev => [...prev, { id: shotId, team: 'opp', x, y, isThree, made, v: 2 }]);
                 setSelectedPlayer(OPPONENT_ID);
-                setPendingShotStat({ statKey: made ? (isThree?'fg3m':'fg2m') : (isThree?'fg3a':'fg2a'), pointVal: made ? (isThree?3:2) : 0, forPid: OPPONENT_ID });
+                setPendingShotStat({ statKey: made ? (isThree?'fg3m':'fg2m') : (isThree?'fg3a':'fg2a'), pointVal: made ? (isThree?3:2) : 0, forPid: OPPONENT_ID, shot: { id: shotId, x, y, isThree } });
             };
             // NEW: logs a follow-up stat (rebound or assist) for one of our players, right in the same
             // flow as a shot instead of a separate trip to the regular keypad. Reuses the same
@@ -1326,6 +1404,7 @@
                     return { ...prev, [num]: { ...s, pts: (s.pts||0) + (t.pts||0), pf: (s.pf||0) + (t.statKey === 'pf' ? 1 : 0) } };
                 });
                 setEventLog(prev => prev.map(e => e.id === t.eventId ? { ...e, oppNum: num, name: `Opp #${num}` } : e));
+                addPlay({ id: Date.now(), kind: 'tag', ref: t.eventId, oppNum: num });
             };
             const updateOppPlayerStat = (num, field, val) => setOppPlayerStats(prev => ({ ...prev, [num]: { ...(prev[num] || {}), [field]: Math.max(0, val) } }));
             // NEW: opponent rosters in scouting reports are stored per team (rosters.varsity / rosters.jv,
@@ -1401,6 +1480,10 @@
                 }
                 // NEW: take the points back off the quarter they were scored in.
                 if (event.val > 0 && event.q) addPeriodPoints(event.type === 'opp' ? 'opp' : 'us', event.q, -event.val);
+                // NEW: undo also removes the play from the play-by-play, and the shot's dot from the shot
+                // chart (it used to stay on the chart and in the shooting-by-area numbers).
+                removePlays(e => e.id === event.id || (e.kind === 'tag' && e.ref === event.id));
+                if (event.shotId) setShotLog(prev => prev.filter(sh => sh.id !== event.shotId));
                 setEventLog(prev => prev.filter(e => e.id !== event.id));
                 showToast("Action Undone", "info");
             };
@@ -1410,6 +1493,8 @@
                 const newLineup = activeLineup.map(id => id === subTarget ? benchPid : id);
                 setActiveLineup(newLineup);
                 const pIn = ROSTER.find(r => r.id === benchPid).name;
+                const pOut = (ROSTER.find(r => r.id === subTarget) || {}).name;
+                addPlay({ id: Date.now(), kind: 'sub', in: pIn, out: pOut, onCourt: newLineup.map(pid => (ROSTER.find(r => r.id === pid) || {}).name).filter(Boolean) });
                 showToast(`${sn(pIn)} checked in`);
                 setSubTarget(null);
             };
@@ -1438,6 +1523,7 @@
                 setShotLog([]);
                 setOppPlayerStats({});
                 setPeriodPoints(defaultPeriodPoints());
+                replacePlays([]);
                 setPendingOppTag(null);
                 setTrackingOpponent(false);
                 showToast("Game Reset.", "info");
@@ -1584,7 +1670,7 @@
                 // otherwise compute it automatically from the final stat line.
                 const potg = potgOverride ? { name: potgOverride, auto: false } : { name: computeAutoPOTG(stats), auto: true };
                 // CHANGED: every saved game is now tagged with the active team and season.
-                const payload = { ...gameMeta, opp: canonicalOpp(gameMeta.opp), team: activeTeam, season: activeSeason, teamScore: tScore, stats, opponentStats, oppRoster, oppPlayerStats, periodPoints, reboundSplit: hasReboundSplit(stats), playStats, plusMinus, shotLog, potg, result: tScore > gameMeta.oppScore ? 'W' : (tScore < gameMeta.oppScore ? 'L' : 'T'), updatedAt: firebase.firestore.FieldValue.serverTimestamp() };
+                const payload = { ...gameMeta, opp: canonicalOpp(gameMeta.opp), team: activeTeam, season: activeSeason, teamScore: tScore, stats, opponentStats, oppRoster, oppPlayerStats, periodPoints, playByPlay: playByPlay || [], reboundSplit: hasReboundSplit(stats), playStats, plusMinus, shotLog, potg, result: tScore > gameMeta.oppScore ? 'W' : (tScore < gameMeta.oppScore ? 'L' : 'T'), updatedAt: firebase.firestore.FieldValue.serverTimestamp() };
                 try { 
                     // NEW: don't wait on the network. The write lands on this device right away and syncs
                     // when the connection is back, so Save Game never hangs on bad gym wifi.
@@ -1593,7 +1679,7 @@
                     carryOppRosterToScouting(payload.opp, activeTeam, oppRoster);
                     showToast(navigator.onLine ? "Game Saved Successfully!" : "Game saved on this iPad. It will sync when you're back online.", "success"); 
                     setPlayerStats({}); setOpponentStats(defaultOpponentStats()); setEventLog([]); setQuarterFouls(0); setOppQuarterFouls(0); setTimeouts({ full: [true,true,true], thirty: [true,true] });
-                    setGameMeta({ date: localToday(), opp: '', oppScore: 0, venue: 'Home', quarter: 1 }); setPlusMinus({}); setShotLog([]); setOppRoster([]); setOppPlayerStats({}); setPeriodPoints(defaultPeriodPoints()); setPendingOppTag(null); setTrackingOpponent(false); setPotgOverride(null); setEditId(null); if (!(opts && opts.stay === true) && !keeperOnly) setView('log'); 
+                    setGameMeta({ date: localToday(), opp: '', oppScore: 0, venue: 'Home', quarter: 1 }); setPlusMinus({}); setShotLog([]); setOppRoster([]); setOppPlayerStats({}); setPeriodPoints(defaultPeriodPoints()); replacePlays([]); setPendingOppTag(null); setTrackingOpponent(false); setPotgOverride(null); setEditId(null); if (!(opts && opts.stay === true) && !keeperOnly) setView('log'); 
                     // NEW: if we were only editing an old saved game, the resets above were local-only
                     // (editingHistoryRef suppressed the push). Now that editing is done, drop the
                     // suppression and pull in whatever the real live game currently looks like.
@@ -1686,7 +1772,7 @@
             };
 
             // --- DATA PROCESSORS ---
-            const updatePlayerStat = (player, field, value) => { const safeVal = Math.max(0, parseInt(value) || 0); const currentStats = playerStats[player] || {}; let updates = { [field]: safeVal }; if (isReboundKey(field)) { const o = field === 'oreb' ? safeVal : orebOf(currentStats); const d = field === 'dreb' ? safeVal : drebOf(currentStats); updates = { oreb: o, dreb: d, reb: o + d }; } if (field.endsWith('m')) { const attKey = field.replace('m', 'a'); if (safeVal > (currentStats[attKey] || 0)) updates[attKey] = safeVal; } else if (field.endsWith('a')) { const makeKey = field.replace('a', 'm'); if (safeVal < (currentStats[makeKey] || 0)) updates[makeKey] = safeVal; } setPlayerStats(prev => ({ ...prev, [player]: { ...prev[player], ...updates } })); };
+            const updatePlayerStat = (player, field, value) => { const safeVal = Math.max(0, parseInt(value) || 0); const currentStats = playerStats[player] || {}; addPlay({ id: Date.now(), kind: 'correction', player, field, from: field === 'dreb' ? drebOf(currentStats) : (currentStats[field] || 0), to: safeVal }); let updates = { [field]: safeVal }; if (isReboundKey(field)) { const o = field === 'oreb' ? safeVal : orebOf(currentStats); const d = field === 'dreb' ? safeVal : drebOf(currentStats); updates = { oreb: o, dreb: d, reb: o + d }; } if (field.endsWith('m')) { const attKey = field.replace('m', 'a'); if (safeVal > (currentStats[attKey] || 0)) updates[attKey] = safeVal; } else if (field.endsWith('a')) { const makeKey = field.replace('a', 'm'); if (safeVal < (currentStats[makeKey] || 0)) updates[makeKey] = safeVal; } setPlayerStats(prev => ({ ...prev, [player]: { ...prev[player], ...updates } })); };
             const getSeasonStats = () => { const totals = {}; ACTIVE_ROSTER.forEach(p => totals[p.name] = { name: p.name, pos: p.pos, games: 0, pts:0, reb:0, ast:0, stl:0, blk:0, to:0, fg2m:0, fg2a:0, fg3m:0, fg3a:0, ftm:0, fta:0 }); visibleGames.forEach(g => g.stats.forEach(s => { if (!totals[s.name]) { const rp = ROSTER.find(r=>r.name===s.name); totals[s.name] = { name: s.name, pos: (rp&&rp.pos)||'', games: 0, pts:0, reb:0, ast:0, stl:0, blk:0, to:0, fg2m:0, fg2a:0, fg3m:0, fg3a:0, ftm:0, fta:0 }; } { const t = totals[s.name]; if (playedInGame(s)) t.games++; t.fg2m+=(s.fg2m||0); t.fg2a+=(s.fg2a||0); t.fg3m+=(s.fg3m||0); t.fg3a+=(s.fg3a||0); t.ftm+=(s.ftm||0); t.fta+=(s.fta||0); t.reb+=(s.reb||0); t.ast+=(s.ast||0); t.stl+=(s.stl||0); t.blk+=(s.blk||0); t.to+=(s.to||0); t.pts+=((s.fg2m||0)*2+(s.fg3m||0)*3+(s.ftm||0)); } })); return Object.values(totals).map(t => { const g = t.games || 1; const totalFGM = t.fg2m + t.fg3m; const totalFGA = t.fg2a + t.fg3a; const eFG = totalFGA > 0 ? ((totalFGM + (0.5 * t.fg3m)) / totalFGA) * 100 : 0; const tsDiv = 2 * (totalFGA + (0.44 * t.fta)); const TS = tsDiv > 0 ? (t.pts / tsDiv) * 100 : 0; return { ...t, ppg:(t.pts/g).toFixed(1), rpg:(t.reb/g).toFixed(1), apg:(t.ast/g).toFixed(1), spg:(t.stl/g).toFixed(1), bpg:(t.blk/g).toFixed(1), topg:(t.to/g).toFixed(1), fgPct:totalFGA>0?Math.round((totalFGM/totalFGA)*100):0, fg3Pct:t.fg3a>0?Math.round((t.fg3m/t.fg3a)*100):0, ftPct:t.fta>0?Math.round((t.ftm/t.fta)*100):0, eFG: Math.round(eFG), TS: Math.round(TS), to:t.to, ast:t.ast }; }).sort((a,b) => { const aVal = parseFloat(a[sortConfig.key])||0, bVal = parseFloat(b[sortConfig.key])||0; return sortConfig.direction === 'asc' ? aVal - bVal : bVal - aVal; }); };
             const getClipboardData = () => { const totalGames = visibleGames.length || 1; const totals = { pts:0, opp:0, reb:0, ast:0, to:0, stocks:0 }; const pMap = {}; ROSTER.forEach(p => pMap[p.name] = { name: p.name, gp:0, pts:0, reb:0, fg3m:0, fg3a:0, ftm:0, fta:0, highs:{pts:0,ast:0,reb:0,stl:0,blk:0} }); let seasonHighs = { pts:{val:0}, ast:{val:0}, reb:{val:0}, stl:{val:0}, blk:{val:0} }; visibleGames.forEach(g => { totals.pts += g.teamScore || 0; totals.opp += g.oppScore || 0; g.stats.forEach(s => { totals.reb += (s.reb||0); totals.ast += (s.ast||0); totals.to += (s.to||0); totals.stocks += ((s.stl||0) + (s.blk||0)); if(pMap[s.name]) { const p = pMap[s.name]; if (playedInGame(s)) p.gp++; const pts = ((s.fg2m||0)*2)+((s.fg3m||0)*3)+(s.ftm||0); p.pts += pts; p.reb += (s.reb||0); p.fg3m += (s.fg3m||0); p.fg3a += (s.fg3a||0); p.ftm += (s.ftm||0); p.fta += (s.fta||0); if(pts > seasonHighs.pts.val) seasonHighs.pts = {val:pts, player:s.name}; if((s.reb||0) > seasonHighs.reb.val) seasonHighs.reb = {val:s.reb, player:s.name}; if((s.ast||0) > seasonHighs.ast.val) seasonHighs.ast = {val:s.ast, player:s.name}; if((s.stl||0) > seasonHighs.stl.val) seasonHighs.stl = {val:s.stl, player:s.name}; if((s.blk||0) > seasonHighs.blk.val) seasonHighs.blk = {val:s.blk, player:s.name}; } }); }); const players = Object.values(pMap).filter(p => p.gp > 0); return { team: { ppg:(totals.pts/totalGames).toFixed(1), opp:(totals.opp/totalGames).toFixed(1), rpg:(totals.reb/totalGames).toFixed(1), apg:(totals.ast/totalGames).toFixed(1), topg:(totals.to/totalGames).toFixed(1), stocks:(totals.stocks/totalGames).toFixed(1), record:(() => { const r = visibleGames.map(gameResult); const t = r.filter(x=>x==='T').length; return `${r.filter(x=>x==='W').length}-${r.filter(x=>x==='L').length}${t ? '-' + t : ''}`; })() }, scorers: [...players].sort((a,b)=>(b.pts/b.gp)-(a.pts/a.gp)).slice(0,3), rebounders: [...players].sort((a,b)=>(b.reb/b.gp)-(a.reb/a.gp)).slice(0,3), snipers: [...players].filter(p=>p.fg3a>5).sort((a,b)=>(b.fg3m/b.fg3a)-(a.fg3m/a.fg3a)).slice(0,3), freeThrowers: [...players].filter(p=>p.fta>5).sort((a,b)=>(b.ftm/b.fta)-(a.ftm/a.fta)).slice(0,3), seasonHighs }; };
             const getPlayerData = (pName) => { const pGames = visibleGames.filter(g => playedInGame((g.stats || []).find(s => s.name === pName))); const totals = { gp: pGames.length, pts:0, reb:0, ast:0, stl:0, blk:0, to:0, fg2m:0, fg2a:0, fg3m:0, fg3a:0, ftm:0, fta:0 }; const highs = { pts:0, reb:0, ast:0, stl:0, blk:0 }; pGames.forEach(g => { const s = g.stats.find(stat => stat.name === pName); const pts = ((s.fg2m||0)*2)+((s.fg3m||0)*3)+(s.ftm||0); totals.pts+=pts; totals.reb+=(s.reb||0); totals.ast+=(s.ast||0); totals.stl+=(s.stl||0); totals.blk+=(s.blk||0); totals.to+=(s.to||0); totals.fg2m+=(s.fg2m||0); totals.fg2a+=(s.fg2a||0); totals.fg3m+=(s.fg3m||0); totals.fg3a+=(s.fg3a||0); totals.ftm+=(s.ftm||0); totals.fta+=(s.fta||0); if(pts>highs.pts) highs.pts=pts; if((s.reb||0)>highs.reb) highs.reb=s.reb; if((s.ast||0)>highs.ast) highs.ast=s.ast; if((s.stl||0)>highs.stl) highs.stl=s.stl; if((s.blk||0)>highs.blk) highs.blk=s.blk; }); const gp = totals.gp || 1; const totalFGM = totals.fg2m + totals.fg3m; const totalFGA = totals.fg2a + totals.fg3a; const eFG = totalFGA > 0 ? ((totalFGM + (0.5 * totals.fg3m)) / totalFGA) * 100 : 0; const tsDiv = 2 * (totalFGA + (0.44 * totals.fta)); const TS = tsDiv > 0 ? (totals.pts / tsDiv) * 100 : 0; return { totals, highs, games: pGames, avgs: { ppg:(totals.pts/gp).toFixed(1), rpg:(totals.reb/gp).toFixed(1), apg:(totals.ast/gp).toFixed(1), spg:(totals.stl/gp).toFixed(1), bpg:(totals.blk/gp).toFixed(1), topg:(totals.to/gp).toFixed(1) }, pcts: { fg:totalFGA>0?Math.round((totalFGM/totalFGA)*100):0, fg2:totals.fg2a>0?Math.round((totals.fg2m/totals.fg2a)*100):0, fg3:totals.fg3a>0?Math.round((totals.fg3m/totals.fg3a)*100):0, ft:totals.fta>0?Math.round((totals.ftm/totals.fta)*100):0, eFG: Math.round(eFG), TS: Math.round(TS) } }; };
@@ -3069,7 +3155,7 @@
                                             </div>
                                             <div className="flex gap-2 w-full md:w-auto">
                                                 <button onClick={() => setViewGame(g)} className="flex-1 md:flex-none py-2 px-4 bg-zinc-800 rounded hover:bg-white hover:text-black font-bold text-xs uppercase transition"><Icon name="eye" className="mr-1.5" />Box score</button>
-                                                {!statKeeperMode && (<button onClick={()=>{if(!requireEditor())return;editingHistoryRef.current=true;setEditId(g.id);setGameMeta({date:g.date,opp:g.opp,oppScore:g.oppScore,venue:g.venue});setPlayStats(g.playStats||[]);setOpponentStats({...defaultOpponentStats(), ...(g.opponentStats||{})});setOppRoster(g.oppRoster||[]);setOppPlayerStats(g.oppPlayerStats||{});setPeriodPoints(g.periodPoints||defaultPeriodPoints());/* FIXED: re-saving an edited game used to wipe its +/-, shot chart and coach's Player of the Game pick, because they were never loaded into the editor. */setPlusMinus(g.plusMinus||{});setShotLog(g.shotLog||[]);setPotgOverride(g.potg&&!g.potg.auto?g.potg.name:null);const sm={};g.stats.forEach(s=>sm[s.name]=s);setPlayerStats(sm);setView('new');}} className="flex-1 md:flex-none py-2 px-4 bg-blue-900/50 text-blue-200 rounded hover:bg-blue-600 hover:text-white font-bold text-xs uppercase transition"><Icon name="pencil" className="mr-1.5" />Edit</button>)}
+                                                {!statKeeperMode && (<button onClick={()=>{if(!requireEditor())return;editingHistoryRef.current=true;setEditId(g.id);setGameMeta({date:g.date,opp:g.opp,oppScore:g.oppScore,venue:g.venue});setPlayStats(g.playStats||[]);setOpponentStats({...defaultOpponentStats(), ...(g.opponentStats||{})});setOppRoster(g.oppRoster||[]);setOppPlayerStats(g.oppPlayerStats||{});setPeriodPoints(g.periodPoints||defaultPeriodPoints());/* FIXED: re-saving an edited game used to wipe its +/-, shot chart and coach's Player of the Game pick, because they were never loaded into the editor. */setPlusMinus(g.plusMinus||{});setShotLog(g.shotLog||[]);replacePlays(g.playByPlay||[]);setPotgOverride(g.potg&&!g.potg.auto?g.potg.name:null);const sm={};g.stats.forEach(s=>sm[s.name]=s);setPlayerStats(sm);setView('new');}} className="flex-1 md:flex-none py-2 px-4 bg-blue-900/50 text-blue-200 rounded hover:bg-blue-600 hover:text-white font-bold text-xs uppercase transition"><Icon name="pencil" className="mr-1.5" />Edit</button>)}
                                                 {!statKeeperMode && (<button onClick={() => deleteGame(g.id)} className="flex-1 md:flex-none py-2 px-4 bg-red-900/30 text-red-400 rounded hover:bg-red-600 hover:text-white font-bold text-xs uppercase transition"><Icon name="trash" className="mr-1.5" /></button>)}
                                             </div>
                                         </div>
@@ -3206,7 +3292,7 @@ service cloud.firestore {
 
                                 {/* CHANGED: the full box score is now the first thing on a saved game (it used to be a
                                     partial table at the very bottom, under the recap). */}
-                                <div className="mb-6"><BoxScore game={viewGame} /></div>
+                                <div className="mb-6 space-y-3"><BoxScore game={viewGame} /><PlayByPlay game={viewGame} /></div>
 
                                 {/* NEW: Player of the Game — shows the saved pick, overridable by an editor. */}
                                 <div className="bg-black/40 border border-white/10 rounded-lg p-3 mb-4 flex flex-col md:flex-row items-center gap-3">
